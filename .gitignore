@@ -1,0 +1,22 @@
+# secrets
+.env
+.env.*
+!.env.example
+
+# data (ViHarMe is shared separately; never commit memes)
+data/
+sample-data/
+images/
+*.jpg
+*.jpeg
+*.png
+
+# outputs
+results/
+*.pt
+
+# python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/

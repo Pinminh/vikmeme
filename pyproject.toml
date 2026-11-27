@@ -1,0 +1,14 @@
+[project]
+name = "vikmeme"
+version = "0.1.0"
+description = "ViK-MemeBLIP2: MemeBLIP2 with injected Vietnamese social knowledge for harmful meme detection (ViHarMe)"
+requires-python = ">=3.11"
+# Local machine: only the Modal client is required. All heavy work runs inside Modal containers.
+dependencies = ["modal>=1.2"]
+
+# Unit tests run inside a Modal container, so no torch is needed locally:
+#   modal run modal_app.py --stage test
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

@@ -1,0 +1,181 @@
+# ViK-MemeBLIP2: method notes
+
+These notes describe the method and the reasons behind each design choice. They are the source for the
+method and experiment sections of the report.
+
+## 1. Motivation
+
+MemeBLIP2 (Liu et al., 2025) detects harmful memes with frozen BLIP-2 encoders and a small trainable
+head. On Vietnamese memes it has two problems:
+
+1. **It cannot read Vietnamese.** BLIP-2's text encoder uses the English `bert-base-uncased`
+   tokenizer. That tokenizer lowercases text and **strips accents**, so "bà", "bá", "bả" and "bã"
+   all become "ba". Vietnamese is tonal, so a large part of the meaning is lost.
+2. **It lacks local social knowledge.** Many Vietnamese memes are only harmful if you know the
+   local context:
+   - teencode and slang ("ko", "dc", "bò đỏ", "3 que")
+   - public figures and viral events
+   - regional stereotypes (Thanh Hóa, "Bắc kỳ")
+   - political references and meme templates
+
+   None of this is in the pixels or the OCR text. The MemeBLIP2 paper itself lists cultural
+   references as a weakness.
+
+The ViHarMe paper also leaves the fine-grained `type` and `target` labels unused.
+
+## 2. Overview
+
+```
+                ┌──────────── offline, label-blind knowledge pipeline ────────────┐
+ meme image ──► │ (1) Qwen3-VL: entities + search queries                         │
+ OCR text   ──► │ (2) retrieval: ViLexNorm slang · ViHOS/ViHSD toxic lexicon ·    │
+                │                Vietnamese Wikipedia · Serper (Google) search     │
+                │ (3) Qwen3-VL: short Vietnamese CONTEXT NOTE grounded on (2)      │
+                └──────────────────────────────────┬───────────────────────────────┘
+                                                   ▼
+ image ─► BLIP-2 ViT-g (frozen) ─► Branch_I ─► v'
+ OCR   ─► ViSoBERT     (frozen) ─► Branch_T ─► t'      f = v' ⊙ t'
+ note  ─► ViSoBERT     (frozen) ─► Branch_K ─► k'      g = σ(W_g[f; k'] + b_g);  z = f + g ⊙ k'
+                                                       h = PreOutput(z)
+                                                       heads: harmful? · type (5) · target (5)
+```
+
+`Branch` is MemeBLIP2's projection followed by its adapter, unchanged.
+
+## 3. Knowledge pipeline (offline, once per meme)
+
+**Label-blind by construction.** No stage ever sees the label. The prompts (`vikmeme/prompts.py`) ask
+for background knowledge only and explicitly forbid a verdict. As an extra safeguard, any sentence in
+a note that still contains a verdict word ("độc hại", "vô hại", "gây hại", "không phù hợp", ...) is
+removed (`vikmeme/notes.py`). The number of removed sentences is logged so it can be reported.
+
+**Fairness.** The VLM is **Qwen3-VL-8B-Instruct**, the same checkpoint the team uses as its prompting
+baseline. Our method therefore uses no stronger model than the baselines do. The VLM serves as a
+*knowledge source*, not as the classifier. Decoding is greedy (temperature 0), so the notes are
+reproducible.
+
+Steps:
+1. **Entity extraction.** The VLM sees the image and OCR text and returns JSON listing:
+   - entities: people, places, organisations, events, meme templates, slang
+   - up to 3 Google search queries in Vietnamese
+2. **Retrieval.** This step is fully automatic, with no manual curation.
+   - *Slang*: a slang → standard map mined from **ViLexNorm** (Nguyen et al., EACL 2024; 10k
+     informal/normalised comment pairs). Each pair is aligned token by token with
+     `difflib.SequenceMatcher`. A replacement is kept if all three hold:
+     - it is seen at least twice;
+     - it is the majority normalisation of that token;
+     - the token is normalised at least as often as it is left unchanged (precision ≥ 0.5).
+
+     The precision filter removes diacritic restorations of real words, such as "nay" → "này", which
+     would otherwise flood the evidence.
+   - *Toxic lexicon*: two sources are combined.
+     - Human-annotated toxic spans from **ViHOS** (Hoang et al., EACL 2023), kept if they appear
+       at least 3 times. A span must also be **mostly** used inside toxic spans (precision ≥ 0.5 over all
+       ViHOS occurrences), otherwise words like "cho", "lại" or "con" would be flagged.
+     - Uni/bi-grams over-represented in HATE/OFFENSIVE comments of **ViHSD** (Luu et al., 2021).
+       A term needs ≥ 8 toxic occurrences and a toxic share of ≥ 60%, and terms are ranked by
+       smoothed log-odds.
+   - *Wikipedia*: for each person, place, organisation or event (max 3), the lead summary of the
+     best-matching Vietnamese Wikipedia page.
+   - *Web*: for each search query (max 3), the top 3 Google results via Serper, localised to
+     Vietnam (`gl=vn, hl=vi`).
+3. **Context note.** The VLM sees the image, the OCR text and the formatted evidence. It writes a note
+   of at most 120 words covering:
+   - the meaning of slang
+   - the people and events referenced
+   - the meme template
+   - any regional, political or cultural background
+
+   The prompt says the evidence may be irrelevant or wrong, so the VLM filters it rather than copying it.
+
+## 4. Model
+
+All encoders are frozen and their features cached. Only the head is trained, which is about 10M parameters.
+
+- **Image.** BLIP-2 ViT-g pooled output, 1408-d. This is v_i in MemeBLIP2 §3.2.
+- **Text and note.** **ViSoBERT** (`uitnlp/visobert`, Nguyen et al., 2023): an XLM-R model
+  pretrained on Vietnamese social-media text, with masked mean pooling, 768-d.
+- **Branch** (one per stream, exactly as in MemeBLIP2 §3.2–3.4):
+  - Projection: `x0 = Dropout(ReLU(LN(W0 x + b0)))` → 1024-d.
+  - Adapter: `y = LN(x + α·Dropout(W2 GELU(W1 LN(x))))`, with bottleneck `max(16, c/1.5)` and a
+    learnable α initialised to 0.1.
+  - Mix: `ρ·Adapter(x) + (1−ρ)·x` with ρ = 0.2, followed by L2 normalisation.
+- **Fusion.**
+  - MemeBLIP2 uses `f = v' ⊙ t'`.
+  - **Ours** adds a *gated knowledge residual*: `g = σ(W_g[f; k'] + b_g)`, `z = f + g ⊙ k'`.
+  - W_g starts at zero and b_g at −2, so at initialisation g ≈ 0.12 and the model behaves almost
+    exactly like MemeBLIP2. Training then decides, per meme and per dimension, how much knowledge
+    to let in.
+  - The gate parameters train with a 30× larger learning rate (`gate_lr_mult`). With Adam each
+    step moves a parameter by about `lr`, so at the head's lr (1e-4) over ~330 steps the gate bias
+    could move only ~0.03 and the gate would stay frozen at its start value. A smoke run showed
+    exactly that: every gate value was 0.119 = σ(−2).
+  - This guards against noisy or irrelevant notes on a dataset of only 350 training memes. The mean
+    gate value is logged for each test meme, for analysis.
+- **Pre-output and heads.**
+  - Pre-output: `Linear → LN → ReLU → Dropout(0.4)`.
+  - Heads: three MLP classifiers (`LN → GELU → Dropout → Linear`, MemeBLIP2 §3.6) for binary
+    harmfulness, harm type and target.
+- **Loss.** `L = CE_bin(class-weighted) + 0.5·CE_type + 0.5·CE_target`.
+  - The type and target losses use **gold-harmful memes only**; harmless memes have no type or target.
+  - Class weights are inverse frequency, because harmless:harmful is about 2.5:1.
+
+### Harm-type grouping (auxiliary head)
+
+Several raw types have only 1–5 examples, so the 11 raw types (plus the data's `religous-offense`
+typo and `others`) are merged into 5 groups:
+
+| Group | Raw types |
+|---|---|
+| general-offense | general-offense, others |
+| sexual | sexual |
+| violence-selfharm | violence, self-harm |
+| propaganda | propaganda |
+| discrimination | racism, sexist, ableism, regionalism, body-shaming, religious offense |
+
+Target keeps its 5 classes. `local` and `individual` are tiny, so their scores are noisy.
+
+## 5. Training and evaluation protocol
+
+- The splits are the fixed ViHarMe splits: 350 / 85 / 100.
+- Optimiser: AdamW with weight decay 1e-4 and grad-norm clipping at 1.0. The schedule is 3 warm-up
+  epochs, then cosine decay, over 30 epochs with batch 32. MemeBLIP2 used 12 epochs with batch 64
+  on 5k memes; we use more epochs and a smaller batch because ViHarMe is about 15× smaller.
+- Model selection: after each epoch, keep the checkpoint with the best **dev AUROC** (MemeBLIP2's
+  rule). The learning rate is chosen from {5e-5, 1e-4, 3e-4} by mean dev AUROC over seeds.
+  **The test set is never used for any choice.**
+- Five seeds (0–4). Report test mean ± std.
+- Decision threshold: tables are reported at 0.5 (Table 1), and at the threshold that maximises dev
+  weighted F1 (Table 2; chosen on dev, applied to test).
+- Hyper-parameter tuning (optional, our method only) is described in [TUNING.md](TUNING.md).
+- Metrics:
+  - Accuracy
+  - weighted P/R/F1 (the same averaging as the ViHarMe paper and the team's baselines)
+  - macro F1
+  - AUROC on P(harmful)
+  - type/target macro F1 on gold-harmful test memes
+
+## 6. Deviations from the MemeBLIP2 paper (state these in the report)
+
+- **Checkpoint.** We use `Salesforce/blip2-itm-vit-g` instead of `blip2-opt-2.7b`. The OPT checkpoint's
+  Q-Former has no text embeddings, so it cannot encode text. The ITM checkpoint contains the same
+  frozen ViT-g and BLIP-2's Q-Former text encoder (the paper's 768-d u_i).
+- **Classifier.** The paper is inconsistent: §3.6 describes an MLP classifier, while §4.2 says
+  cosine. We follow the §3 equations and use the MLP.
+- **Epochs and batch size** are adapted to the dataset size (see §5). E1 shares the exact protocol of
+  our method, so the comparison is fair.
+
+## 7. Threats to validity (worth a paragraph in the report)
+
+- **Small test set.** There are only 100 test memes (28 harmful), so a single meme moves accuracy by
+  1 point. Use the multi-seed std when judging whether a difference is real.
+- **Web results change over time.** They are cached on the Volume, so the reported run is
+  reproducible from the cache, but a fresh run later could retrieve different pages.
+- **VLM knowledge versus retrieved knowledge.** E4 (note without retrieval) and E5 (evidence without
+  a note) separate the two.
+- **Lexicon coverage.** On ViHarMe the toxic lexicon matches about 32% of memes (harmful memes are 28%).
+  The most frequent hits are rude informal words ("mày", "thằng", "đéo") but also "nó" and "mẹ". ViHSD
+  shows these are over-represented in toxic comments, so they survive the automatic filters. The VLM
+  is told the evidence may be irrelevant, and E7b (without the lexicon) measures the effect.
+- **Lexicon leakage.** Entries in the toxic lexicon are flagged words, not labels. Still, report
+  E7b (without the lexicon) to show the method does not rely on keyword spotting alone.
