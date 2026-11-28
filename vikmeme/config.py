@@ -48,12 +48,10 @@ class RunConfig:
     note_variants: tuple[str, ...]
     max_search_queries: int              # Serper queries per meme
     max_wiki_entities: int               # Wikipedia lookups per meme
-    seeds: tuple[int, ...]
-    lrs: tuple[float, ...]
+    seeds: tuple[int, ...]               # default training seeds; override with --seeds
+    lrs: tuple[float, ...]               # default learning rate(s); override with --lr
     epochs: int
     experiments: tuple[str, ...] = field(default=())  # empty = all experiments in experiments.py
-    sweep_trials: int = 60                # random-search trials (stage `sweep`)
-    sweep_seeds: tuple[int, ...] = (0, 1, 2)
 
     @property
     def run_dir(self) -> PurePosixPath:
@@ -84,8 +82,6 @@ RUNS: dict[str, RunConfig] = {
         lrs=(1e-4,),
         epochs=1,
         experiments=("E1_memeblip2", "E5_evidence_only", "E6_full"),
-        sweep_trials=3,
-        sweep_seeds=(0,),
     ),
     "full": RunConfig(
         name="full",
@@ -95,8 +91,9 @@ RUNS: dict[str, RunConfig] = {
         note_variants=ALL_NOTE_VARIANTS,
         max_search_queries=3,
         max_wiki_entities=3,
-        seeds=(0, 1, 2, 3, 4),
-        lrs=(5e-5, 1e-4, 3e-4),
+        # One seed and one lr by default. The experimenter adds seeds explicitly (--seeds 0,1,2).
+        seeds=(0,),
+        lrs=(1e-4,),
         epochs=30,
     ),
 }

@@ -1,10 +1,12 @@
 """Aggregate per-run JSON results into tables (Markdown + CSV) for the report.
 
-For each experiment, the learning rate with the best MEAN DEV AUROC over seeds is selected (tuned
-rows have a single, sweep-chosen lr). TEST metrics of that lr are then reported as mean ± std over seeds:
-  * Table 1: decision threshold 0.5 (the MemeBLIP2 protocol)
-  * Table 2: threshold tuned on dev for weighted F1 (`test_at_dev_threshold`)
-Rows named "<experiment>_tuned" come from the `sweep` stage.
+One row per results folder: an experiment with default settings ("E6_full") or with hand-chosen
+settings ("E6_full__<name>", from `--params ... --name <name>`). If a row was trained with several
+learning rates, the one with the best MEAN DEV AUROC over seeds is used.
+  * Table 0: DEV results - the only table to use when choosing settings
+  * Table 1: TEST, decision threshold 0.5 (the MemeBLIP2 protocol)
+  * Table 2: TEST, threshold tuned on dev for weighted F1 (`test_at_dev_threshold`)
+  * Table 3: knowledge-gate values; then the settings of every custom row
 """
 from __future__ import annotations
 
@@ -19,7 +21,7 @@ import numpy as np
 from .experiments import EXPERIMENTS
 
 BIN_COLS = ("acc", "precision_w", "recall_w", "f1_w", "f1_macro", "auroc")
-TUNED_SUFFIX = "_tuned"
+SEP = "__"   # "<experiment>__<settings name>"
 
 
 def _mean_std(xs):
@@ -41,23 +43,24 @@ def _dev_score(runs: list[dict]) -> tuple[float, float]:
 
 
 def load_results(results_dir: str | Path) -> list[dict]:
-    """Per-run JSONs live in <results>/<experiment>/seed*_lr*.json (sweep trials are excluded)."""
+    """Per-run JSONs live in <results>/<row name>/seed*_lr*.json."""
     return [json.loads(p.read_text(encoding="utf-8")) for p in sorted(Path(results_dir).glob("*/seed*.json"))]
 
 
+def _base(name: str) -> str:
+    return name.split(SEP, 1)[0]
+
+
 def _ordered_names(present) -> list[str]:
-    names = []
-    for n in EXPERIMENTS:
-        for cand in (n, n + TUNED_SUFFIX):
-            if cand in present:
-                names.append(cand)
-    return names
+    """Experiments in their defined order; each default row first, then its custom-settings rows A-Z."""
+    order = {n: k for k, n in enumerate(EXPERIMENTS)}
+    known = [n for n in present if _base(n) in order]
+    return sorted(known, key=lambda n: (order[_base(n)], SEP in n, n))
 
 
 def _description(name: str) -> str:
-    if name.endswith(TUNED_SUFFIX):
-        return EXPERIMENTS[name[: -len(TUNED_SUFFIX)]].description + " [hyper-parameters tuned on dev]"
-    return EXPERIMENTS[name].description
+    desc = EXPERIMENTS[_base(name)].description
+    return desc + (f" [settings: {name.split(SEP, 1)[1]}]" if SEP in name else "")
 
 
 def summarize(results: list[dict]) -> list[dict]:
@@ -72,6 +75,11 @@ def summarize(results: list[dict]) -> list[dict]:
         runs = lrs[best_lr]
         row = {"experiment": name, "description": _description(name),
                "lr": best_lr, "n_seeds": len(runs), "n_params": runs[0]["n_params"]}
+        row["dev_auroc"] = _mean_std([r["dev"]["auroc"] for r in runs])
+        row["dev_f1_w"] = _mean_std([r["dev"]["f1_w"] for r in runs])
+        row["dev_thr_f1_w"] = _mean_std([r["dev_at_dev_threshold"]["f1_w"] for r in runs])
+        row["dev_f1_macro"] = _mean_std([r["dev"]["f1_macro"] for r in runs])
+        row["best_epoch"] = _mean_std([float(r["best_epoch"]) for r in runs])
         for c in BIN_COLS:
             row[c] = _mean_std([r["test"][c] for r in runs])
             row[f"thr_{c}"] = _mean_std([r["test_at_dev_threshold"][c] for r in runs])
@@ -94,8 +102,19 @@ def write_tables(rows: list[dict], out_dir: str | Path) -> str:
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    head0 = ["Experiment", "dev AUROC", "dev F1 (w) @0.5", "dev F1 (w) @dev thr", "dev F1 (macro)",
+             "best epoch", "lr", "seeds"]
+    lines = ["### Table 0 - DEV results (choose settings with THIS table, never with the test tables)", "",
+             "| " + " | ".join(head0) + " |", "|" + "---|" * len(head0)]
+    for r in rows:
+        cells = [r["experiment"]] + [_fmt(*r[k]) for k in ("dev_auroc", "dev_f1_w", "dev_thr_f1_w", "dev_f1_macro")]
+        cells += [f"{r['best_epoch'][0]:.1f}", f"{r['lr']:g}", str(r["n_seeds"])]
+        lines.append("| " + " | ".join(cells) + " |")
+    lines += ["", "Mean ± std over seeds (%). Dev has only 85 memes: a difference under ~3 points "
+                  "(or under one std) is noise.", ""]
+
     head = ["Experiment", "Acc", "P (w)", "R (w)", "F1 (w)", "F1 (macro)", "AUROC", "Type F1 (m)", "Target F1 (m)", "lr", "seeds"]
-    lines = ["### Table 1 - test, threshold 0.5", "",
+    lines += ["### Table 1 - test, threshold 0.5", "",
              "| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
     for r in rows:
         cells = [r["experiment"]] + [_fmt(*r[c]) for c in BIN_COLS]
@@ -122,7 +141,7 @@ def write_tables(rows: list[dict], out_dir: str | Path) -> str:
             lines.append(f"| {r['experiment']} | {r['gate_harmful']:.3f} | {r['gate_harmless']:.3f} |")
     tuned = [r for r in rows if "overrides" in r]
     if tuned:
-        lines += ["", "### Tuned hyper-parameters", ""]
+        lines += ["", "### Settings of the custom rows (everything else = defaults)", ""]
         for r in tuned:
             lines.append(f"- **{r['experiment']}**: `{json.dumps(r['overrides'])}`")
     md = "\n".join(lines)
@@ -130,11 +149,14 @@ def write_tables(rows: list[dict], out_dir: str | Path) -> str:
 
     with open(out_dir / "summary.csv", "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
-        w.writerow(["experiment", "description", "lr", "n_seeds", "n_params"]
+        w.writerow(["experiment", "description", "settings", "lr", "n_seeds", "n_params"]
+                   + [f"{c}_{s}" for c in ("dev_auroc", "dev_thr_f1_w") for s in ("mean", "std")]
                    + [f"{c}_{s}" for c in BIN_COLS for s in ("mean", "std")]
                    + [f"thr_{c}_{s}" for c in BIN_COLS for s in ("mean", "std")])
         for r in rows:
-            w.writerow([r["experiment"], r["description"], r["lr"], r["n_seeds"], r["n_params"]]
+            w.writerow([r["experiment"], r["description"], json.dumps(r.get("overrides", {})), r["lr"],
+                        r["n_seeds"], r["n_params"]]
+                       + [v for c in ("dev_auroc", "dev_thr_f1_w") for v in r[c]]
                        + [v for c in BIN_COLS for v in r[c]]
                        + [v for c in BIN_COLS for v in r[f"thr_{c}"]])
     return md

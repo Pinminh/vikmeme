@@ -142,12 +142,15 @@ Target keeps its 5 classes. `local` and `individual` are tiny, so their scores a
   epochs, then cosine decay, over 30 epochs with batch 32. MemeBLIP2 used 12 epochs with batch 64
   on 5k memes; we use more epochs and a smaller batch because ViHarMe is about 15× smaller.
 - Model selection: after each epoch, keep the checkpoint with the best **dev AUROC** (MemeBLIP2's
-  rule). The learning rate is chosen from {5e-5, 1e-4, 3e-4} by mean dev AUROC over seeds.
+  rule). The default learning rate is 1e-4. If several are trained (`--lr`), the one with the best
+  mean dev AUROC is reported.
   **The test set is never used for any choice.**
-- Five seeds (0–4). Report test mean ± std.
+- One seed (0) by default. The experimenter may add seeds (`--seeds 0,1,2,...`) and then report test
+  mean ± std.
 - Decision threshold: tables are reported at 0.5 (Table 1), and at the threshold that maximises dev
   weighted F1 (Table 2; chosen on dev, applied to test).
-- Hyper-parameter tuning (optional, our method only) is described in [TUNING.md](TUNING.md).
+- Hyper-parameters of our method may be tuned **by hand on dev** (our method only; no automatic search).
+  The procedure is in [TUNING.md](TUNING.md).
 - Metrics:
   - Accuracy
   - weighted P/R/F1 (the same averaging as the ViHarMe paper and the team's baselines)
@@ -168,7 +171,7 @@ Target keeps its 5 classes. `local` and `individual` are tiny, so their scores a
 ## 7. Threats to validity (worth a paragraph in the report)
 
 - **Small test set.** There are only 100 test memes (28 harmful), so a single meme moves accuracy by
-  1 point. Use the multi-seed std when judging whether a difference is real.
+  1 point. If you have several seeds, use their std when judging whether a difference is real.
 - **Web results change over time.** They are cached on the Volume, so the reported run is
   reproducible from the cache, but a fresh run later could retrieve different pages.
 - **VLM knowledge versus retrieved knowledge.** E4 (note without retrieval) and E5 (evidence without

@@ -12,21 +12,24 @@ Stages, in order: kb -> entities -> retrieve -> notes -> features -> train -> re
 Every stage skips work that is already on the Volume. Pass --force to redo it.
 
 GPU types can be overridden with environment variables when launching:
-    VIKMEME_VLM_GPU   (default L40S)  used by the entities and notes stages (Qwen3-VL via vLLM)
-    VIKMEME_FEAT_GPU  (default L4)    used by the features stage (BLIP-2 + ViSoBERT)
+    VIKMEME_VLM_GPU   (default H100)  used by the entities and notes stages (Qwen3-VL via vLLM)
+    VIKMEME_FEAT_GPU  (default H100)  used by the features stage (BLIP-2 + ViSoBERT)
+
+Training uses one seed and one lr by default. Add more explicitly: --seeds 0,1,2  --lr 5e-5,1e-4
 """
 from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 
 import modal
 
 HERE = Path(__file__).parent
 VOLUME_NAME = os.environ.get("VIKMEME_VOLUME", "vikmeme")
-VLM_GPU = os.environ.get("VIKMEME_VLM_GPU", "L40S")
-FEAT_GPU = os.environ.get("VIKMEME_FEAT_GPU", "L4")
+VLM_GPU = os.environ.get("VIKMEME_VLM_GPU", "H100")
+FEAT_GPU = os.environ.get("VIKMEME_FEAT_GPU", "H100")
 
 app = modal.App("vikmeme")
 vol = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)
@@ -183,9 +186,11 @@ def vlm_entities(run_name: str, force: bool = False) -> dict:
 @app.function(image=light_image, volumes=VOLS, secrets=[serper_secret], timeout=3 * 3600)
 def retrieve(run_name: str, force: bool = False) -> dict:
     """Look each meme up in the lexicons, Vietnamese Wikipedia and Serper web search."""
+    import time
+
     from vikmeme.config import CACHE_DIR, KB_DIR, get_run
     from vikmeme.data import ocr_text
-    from vikmeme.retrieval import SerperClient, WikiClient, gather_evidence
+    from vikmeme.retrieval import RETRIES, SerperClient, WikiClient, gather_evidence_parallel, wiki_names
 
     run = get_run(run_name)
     out_p = Path(run.knowledge_dir) / "evidence.jsonl"
@@ -201,18 +206,28 @@ def retrieve(run_name: str, force: bool = False) -> dict:
     wiki = WikiClient(CACHE_DIR)
     serper = SerperClient(os.environ.get("SERPER_API_KEY", ""), CACHE_DIR)
 
-    rows = []
-    for k, (s, _) in enumerate(_memes(run)):
-        ev = gather_evidence(ocr_text(s), ents.get(s["image"], {}), slang, toxic, wiki, serper,
-                             run.max_wiki_entities, run.max_search_queries)
-        rows.append({"image": s["image"], **ev})
-        if (k + 1) % 50 == 0:
-            print(f"  {k + 1} memes, {serper.n_calls} new Serper calls")
-            vol.commit()  # persist the cache in case the run is interrupted
+    memes = _memes(run)
+    t0 = time.monotonic()
+    # Wikipedia: every entity name in a few batched requests (20 titles each), before the per-meme pass.
+    names = [n for s, _ in memes for n in wiki_names(ents.get(s["image"], {}), run.max_wiki_entities)]
+    wiki.prefetch(names)
+    print(f"  wikipedia: {len(set(n.lower() for n in names))} names, {wiki.n_requests} requests, "
+          f"{wiki.n_failed} failed titles, {time.monotonic() - t0:.0f}s")
+    vol.commit()
+
+    def progress(done):
+        print(f"  {done}/{len(memes)} memes, {serper.n_calls} new Serper calls, {wiki.n_failed} wiki failures, "
+              f"{RETRIES['n']} rate-limit retries, {time.monotonic() - t0:.0f}s")
+        vol.commit()  # persist the cache in case the run is interrupted
+
+    evs = gather_evidence_parallel([(ocr_text(s), ents.get(s["image"], {})) for s, _ in memes],
+                                   slang, toxic, wiki, serper, run.max_wiki_entities,
+                                   run.max_search_queries, workers=16, on_progress=progress)
+    rows = [{"image": s["image"], **ev} for (s, _), ev in zip(memes, evs)]
     _write_jsonl(out_p, rows)
     vol.commit()
     stats = {"n": len(rows), "serper_calls": serper.n_calls, "serper_failed": serper.n_failed,
-             "wiki_failed": wiki.n_failed,
+             "wiki_failed": wiki.n_failed, "seconds": round(time.monotonic() - t0),
              **{f"with_{src}": sum(bool(r[src]) for r in rows) for src in ("slang", "toxic", "wiki", "web")}}
     print(stats)
     return stats
@@ -240,7 +255,9 @@ def vlm_notes(run_name: str, force: bool = False) -> dict:
     memes = _memes(run)
     evidence = {r["image"]: r for r in _read_jsonl(ev_p)}
     vlm = VLM(run.vlm_model)
-    stats = {}
+    # All variants go to vLLM as ONE batch, which keeps the GPU saturated (much faster than one
+    # batch per variant).
+    all_imgs, all_prompts = [], []
     for variant in todo:
         if variant == "noret":
             ev_texts = [None] * len(memes)
@@ -248,8 +265,12 @@ def vlm_notes(run_name: str, force: bool = False) -> dict:
             sources = EVIDENCE_SOURCES if variant == "full" else tuple(
                 s for s in EVIDENCE_SOURCES if s != variant.removeprefix("minus_"))
             ev_texts = [format_evidence(evidence.get(s["image"], {}), sources) for s, _ in memes]
-        prompts = [note_prompt(ocr_text(s), e) for (s, _), e in zip(memes, ev_texts)]
-        raw = vlm.generate([p for _, p in memes], prompts, max_tokens=400)
+        all_prompts += [note_prompt(ocr_text(s), e) for (s, _), e in zip(memes, ev_texts)]
+        all_imgs += [p for _, p in memes]
+    all_raw = vlm.generate(all_imgs, all_prompts, max_tokens=400)
+    stats = {}
+    for k, variant in enumerate(todo):
+        raw = all_raw[k * len(memes):(k + 1) * len(memes)]
         rows = []
         for (s, _), r in zip(memes, raw):
             note, removed = sanitize_note(r)
@@ -323,13 +344,14 @@ def _load_experiment_data(run, exp_name: str) -> dict:
     return {k: build_tensors(v, feats, EXPERIMENTS[exp_name]) for k, v in splits.items()}
 
 
-@app.function(image=torch_image, volumes=VOLS, cpu=4, memory=8192, timeout=3 * 3600)
+@app.function(image=torch_image, volumes=VOLS, cpu=4, memory=8192, timeout=3600)
 def train_experiment(run_name: str, exp_name: str, force: bool = False,
-                     overrides_json: str = "", out_name: str = "") -> dict:
-    """Train one experiment for every seed (and every lr of the run, unless `overrides` fixes lr).
+                     overrides_json: str = "", out_name: str = "", seeds: tuple = (), lrs: tuple = ()) -> dict:
+    """Train one experiment for each requested seed and lr (defaults: the run's `seeds` and `lrs`).
 
-    With `overrides_json` (a tuned config from the sweep stage), the results are saved under
-    `out_name` (e.g. "E6_full_tuned"). CPU is enough because the features are cached.
+    `overrides_json` holds hand-chosen settings (see docs/TUNING.md). They are saved under `out_name`
+    (e.g. "E6_full__small_head"), so every settings set gets its own row in the report. An "lr" key in
+    the overrides fixes the lr. CPU is enough because the features are cached.
     """
     from dataclasses import replace
 
@@ -341,66 +363,39 @@ def train_experiment(run_name: str, exp_name: str, force: bool = False,
     exp = EXPERIMENTS[exp_name]
     feat_paths = [Path(run.features_dir) / f"{n}.pt" for n in required_features([exp_name])]
     overrides = json.loads(overrides_json) if overrides_json else {}
-    train_kw, head_kw = split_overrides(overrides)
+    train_kw, head_kw = split_overrides(overrides)       # raises on unknown setting names
     out_name = out_name or exp_name
     out_dir = Path(run.results_dir) / out_name
     out_dir.mkdir(parents=True, exist_ok=True)
+    # A name always means ONE settings set: refuse to mix results of different settings under it.
+    for old in out_dir.glob("seed*.json"):
+        prev = json.loads(old.read_text(encoding="utf-8")).get("overrides", {})
+        if prev != overrides:
+            if not force:
+                raise ValueError(f"'{out_name}' already holds results for settings {prev}, not {overrides}. "
+                                 "Pick a new --name, or pass --force to replace them.")
+            old.unlink()   # --force: drop the results of the old settings
     data = _load_experiment_data(run, exp_name)
 
     base = replace(TrainConfig(epochs=run.epochs), **train_kw)
-    lrs = [base.lr] if "lr" in train_kw else list(run.lrs)
+    lrs = [base.lr] if "lr" in train_kw else list(lrs or run.lrs)
     n_new = 0
-    for seed in run.seeds:
+    for seed in (seeds or run.seeds):
         for lr in lrs:
             p = out_dir / f"seed{seed}_lr{lr:g}.json"
-            if not force and not _stale(p, *feat_paths):   # redo automatically if features changed
+            if not force and not _stale(p, *feat_paths):   # done already (redone automatically if features changed)
                 continue
             res = train_one(exp, data, seed=seed, tc=replace(base, lr=lr), head_overrides=head_kw)
             res["experiment"] = out_name
             res["base_experiment"] = exp_name
             res["overrides"] = overrides
             p.write_text(json.dumps(res, ensure_ascii=False, indent=1, default=float), encoding="utf-8")
+            # Only DEV numbers are printed here: choose settings on dev; test is in the report.
             print(f"{out_name} seed={seed} lr={lr:g}: best_epoch={res['best_epoch']} "
-                  f"dev_auroc={res['dev']['auroc']:.3f} test_f1w={res['test']['f1_w']:.3f} "
-                  f"test_f1w@thr={res['test_at_dev_threshold']['f1_w']:.3f}")
+                  f"dev_auroc={res['dev']['auroc']:.3f} dev_f1w@thr={res['dev_at_dev_threshold']['f1_w']:.3f}")
             n_new += 1
     vol.commit()
     return {"experiment": out_name, "new_runs": n_new}
-
-
-@app.function(image=torch_image, volumes=VOLS, cpu=2, memory=4096, timeout=3600)
-def sweep_trial(run_name: str, exp_name: str, trial_id: int, params_json: str, force: bool = False) -> dict:
-    """One random-search trial: train with `params` on every sweep seed and score on DEV only."""
-    from dataclasses import replace
-
-    from vikmeme.config import get_run
-    from vikmeme.experiments import EXPERIMENTS, required_features
-    from vikmeme.train import TrainConfig, split_overrides, train_one
-    from vikmeme.tuning import trial_score
-
-    run = get_run(run_name)
-    out_p = Path(run.results_dir) / "sweeps" / exp_name / f"trial_{trial_id:03d}.json"
-    params = json.loads(params_json)
-    feat_paths = [Path(run.features_dir) / f"{n}.pt" for n in required_features([exp_name])]
-    if not force and not _stale(out_p, *feat_paths):
-        prev = json.loads(out_p.read_text(encoding="utf-8"))
-        if prev["params"] == params:
-            return prev
-    train_kw, head_kw = split_overrides(params)
-    data = _load_experiment_data(run, exp_name)
-    tc = replace(TrainConfig(epochs=run.epochs), **train_kw)
-    seed_results = []
-    for seed in run.sweep_seeds:
-        r = train_one(EXPERIMENTS[exp_name], data, seed=seed, tc=tc, head_overrides=head_kw)
-        # Keep only DEV numbers: the sweep must never look at test.
-        seed_results.append({k: r[k] for k in ("seed", "best_epoch", "dev", "dev_threshold", "dev_at_dev_threshold")})
-    f1, auroc = trial_score(seed_results)
-    out = {"trial": trial_id, "experiment": exp_name, "params": params, "score_dev_f1w_tuned": f1,
-           "score_dev_auroc": auroc, "seeds": seed_results}
-    out_p.parent.mkdir(parents=True, exist_ok=True)
-    out_p.write_text(json.dumps(out, ensure_ascii=False, indent=1, default=float), encoding="utf-8")
-    vol.commit()
-    return out
 
 
 @app.function(image=torch_image, volumes=VOLS, timeout=600)
@@ -424,7 +419,7 @@ def make_report(run_name: str) -> str:
     md = write_tables(summarize(results), run.results_dir)
     if stale:
         md = ("> **WARNING - stale rows:** " + ", ".join(sorted(stale)) + " were trained on features that have "
-              "since changed. Re-run `--stage train` (and `--stage sweep` for *_tuned rows) before using them.\n\n" + md)
+              "since changed. Re-run `--stage train` for them (same --params/--name) before using them.\n\n" + md)
         (Path(run.results_dir) / "summary.md").write_text(md, encoding="utf-8")
     vol.commit()
     return md
@@ -456,52 +451,111 @@ def _upload(data_dir: str) -> None:
     print(f"Uploaded {src} to volume '{VOLUME_NAME}' at /data")
 
 
-def _sweep(run: str, cfg, exp_names: list[str], trials: int, sweep_seed: int, force: bool) -> None:
-    """Random search on DEV for each experiment, then a final multi-seed run of the best config."""
-    from vikmeme.experiments import EXPERIMENTS
-    from vikmeme.tuning import sample_trials
+# Knowledge + features of a run, in pipeline order. Import uploads them in this order, one group at a
+# time, so each output is newer than its inputs and no stage is considered stale afterwards.
+_SHARE_GROUPS = (("kb", "/kb", ("slang.json", "toxic.json")),
+                 ("knowledge", "/runs/{run}/knowledge", ("entities.jsonl",)),
+                 ("knowledge", "/runs/{run}/knowledge", ("evidence.jsonl",)),
+                 ("knowledge", "/runs/{run}/knowledge", ("notes_*.jsonl",)),
+                 ("features", "/runs/{run}/features", ("*.pt",)))
 
-    for exp_name in exp_names:
-        exp = EXPERIMENTS[exp_name]
-        n = trials or cfg.sweep_trials
-        cands = sample_trials(n, sweep_seed, has_knowledge=exp.know_feat is not None,
-                              multitask=exp.multitask, fusion=exp.fusion)
-        print(f"\n--- sweep {exp_name}: {n} trials x {len(cfg.sweep_seeds)} seeds (objective: dev weighted F1 @ dev threshold)")
-        results = list(sweep_trial.starmap([(run, exp_name, i, json.dumps(t), force) for i, t in enumerate(cands)],
-                                           order_outputs=False))
-        results.sort(key=lambda r: (r["score_dev_f1w_tuned"], r["score_dev_auroc"]), reverse=True)
-        print(f"{'rank':>4} {'trial':>5} {'devF1w@thr':>10} {'devAUROC':>8}  params")
-        for k, r in enumerate(results[:10]):
-            print(f"{k + 1:>4} {r['trial']:>5} {r['score_dev_f1w_tuned']:>10.4f} {r['score_dev_auroc']:>8.4f}  {r['params']}")
-        default = next(r for r in results if r["trial"] == 0)
-        print(f"default config (trial 0): devF1w@thr={default['score_dev_f1w_tuned']:.4f}")
 
-        local = HERE / "results" / run
-        local.mkdir(parents=True, exist_ok=True)
-        ranked = [{"rank": k + 1, "trial": r["trial"], "score_dev_f1w_tuned": r["score_dev_f1w_tuned"],
-                   "score_dev_auroc": r["score_dev_auroc"], "params": r["params"]} for k, r in enumerate(results)]
-        (local / f"sweep_{exp_name}.json").write_text(json.dumps(ranked, indent=1), encoding="utf-8")
-        print(f"ranking saved to {local / f'sweep_{exp_name}.json'}")
+def _export(run: str, out_dir: str) -> None:
+    """Download a run's lexicons, entities, evidence, notes and features from the Volume."""
+    import fnmatch
 
-        best = results[0]["params"]
-        print(f"final run of the best config on all seeds {cfg.seeds} -> {exp_name}_tuned")
-        print(train_experiment.remote(run, exp_name, force, json.dumps(best), f"{exp_name}_tuned"))
+    dst = Path(out_dir or f"artifacts/{run}").expanduser().resolve()
+    n = 0
+    for sub, remote, patterns in _SHARE_GROUPS:
+        remote = remote.format(run=run)
+        try:
+            entries = [e.path for e in vol.listdir(remote)]
+        except Exception:
+            entries = []
+        for path in entries:
+            name = path.rsplit("/", 1)[-1]
+            if not any(fnmatch.fnmatch(name, p) for p in patterns):
+                continue
+            (dst / sub).mkdir(parents=True, exist_ok=True)
+            with open(dst / sub / name, "wb") as f:
+                for chunk in vol.read_file(path):
+                    f.write(chunk)
+            n += 1
+            print(f"  {remote}/{name}")
+    if n == 0:
+        raise SystemExit(f"nothing to export for run '{run}' - run the pipeline first")
+    print(f"Exported {n} files to {dst}. Share this folder (zip) with your teammate; "
+          f"they load it with: modal run modal_app.py --stage import --run {run} --data-dir <folder>")
+
+
+def _import(run: str, src_dir: str) -> None:
+    """Upload an exported folder to this account's Volume, so the pipeline starts at `train`."""
+    import time
+
+    src = Path(src_dir).expanduser().resolve()
+    if not (src / "knowledge").is_dir():
+        raise SystemExit(f"{src} does not look like an export folder (no knowledge/ subfolder)")
+    for sub, remote, patterns in _SHARE_GROUPS:
+        files = sorted({f for p in patterns for f in (src / sub).glob(p)}) if (src / sub).is_dir() else []
+        if not files:
+            continue
+        with vol.batch_upload(force=True) as batch:
+            for f in files:
+                batch.put_file(f, f"{remote.format(run=run)}/{f.name}")
+        print(f"  uploaded {len(files)} file(s) to {remote.format(run=run)}")
+        time.sleep(1.5)  # strictly increasing modification times, group by group
+    print(f"Imported {src} into volume '{VOLUME_NAME}'. Next: modal run modal_app.py --stage train,report --run {run}")
+
+
+def _parse_params(text: str) -> dict:
+    """'d=512,p_pre=0.6,class_weight=sqrt' -> {'d': 512, 'p_pre': 0.6, 'class_weight': 'sqrt'}."""
+    out = {}
+    for item in filter(None, (x.strip() for x in text.split(","))):
+        if "=" not in item:
+            raise SystemExit(f"--params: expected key=value, got '{item}'")
+        k, v = (x.strip() for x in item.split("=", 1))
+        for cast in (int, float):
+            try:
+                v = cast(v)
+                break
+            except ValueError:
+                pass
+        out[k] = v
+    return out
 
 
 @app.local_entrypoint()
 def main(stage: str = "all", run: str = "smoke", data_dir: str = "", only: str = "", force: bool = False,
-         trials: int = 0, sweep_seed: int = 0):
+         seeds: str = "", lr: str = "", params: str = "", name: str = ""):
+    """Train-stage options (see docs/TUNING.md):
+      --seeds 0,1,2                seeds to train (default: the run's, i.e. seed 0)
+      --lr 5e-5,1e-4               learning rate(s) (default: the run's, i.e. 1e-4)
+      --params "d=512,p_pre=0.6"   hand-chosen settings; needs --name
+      --name small_head            label for this settings set; results go to <experiment>__<name>
+    """
     from vikmeme.config import get_run
     from vikmeme.experiments import EXPERIMENTS
 
-    if stage == "sweep":
-        cfg = get_run(run)
-        exps = [e.strip() for e in only.split(",") if e.strip()] or ["E6_full"]
-        unknown = [e for e in exps if e not in EXPERIMENTS]
-        if unknown:
-            raise SystemExit(f"unknown experiments {unknown}. Known: {list(EXPERIMENTS)}")
-        _sweep(run, cfg, exps, trials, sweep_seed, force)
-        print("\nNow run:  modal run modal_app.py --stage report --run", run)
+    try:
+        seed_list = tuple(int(x) for x in seeds.split(",") if x.strip())
+        lr_list = tuple(float(x) for x in lr.split(",") if x.strip())
+    except ValueError:
+        raise SystemExit("--seeds takes integers like 0,1,2 and --lr takes numbers like 5e-5,1e-4")
+
+    overrides = _parse_params(params)
+    if overrides and not name:
+        raise SystemExit("--params needs a --name for this settings set, e.g. --name small_head")
+    if name and not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", name):
+        raise SystemExit("--name may only use letters, digits, '_' and '-' (max 40 characters)")
+    if (overrides or name) and "train" not in [s.strip() for s in stage.split(",")]:
+        raise SystemExit("--params/--name only apply to the train stage")
+    if stage == "export":   # --data-dir = destination folder (default artifacts/<run>)
+        _export(run, data_dir)
+        return
+    if stage == "import":   # --data-dir = a folder produced by `export`
+        if not data_dir:
+            raise SystemExit("--data-dir is required for --stage import")
+        _import(run, data_dir)
         return
     if stage == "test":
         code = run_tests.remote()
@@ -519,7 +573,7 @@ def main(stage: str = "all", run: str = "smoke", data_dir: str = "", only: str =
     stages = STAGES if stage == "all" else tuple(s.strip() for s in stage.split(","))
     for s in stages:
         if s not in STAGES:
-            raise SystemExit(f"unknown stage '{s}'. Choose from: test, upload, all, sweep, {', '.join(STAGES)}")
+            raise SystemExit(f"unknown stage '{s}'. Choose from: test, upload, export, import, all,{', '.join(STAGES)}")
 
     for s in stages:
         print(f"\n===== stage: {s} (run={run}) =====")
@@ -538,7 +592,11 @@ def main(stage: str = "all", run: str = "smoke", data_dir: str = "", only: str =
             unknown = [e for e in exps if e not in EXPERIMENTS]
             if unknown:
                 raise SystemExit(f"unknown experiments {unknown}. Known: {list(EXPERIMENTS)}")
-            for r in train_experiment.starmap([(run, e, force) for e in exps]):
+            print(f"seeds={list(seed_list or cfg.seeds)} lr={list(lr_list or cfg.lrs)} "
+                  f"settings={overrides or 'defaults'}" + (f" name={name}" if name else ""))
+            jobs = [(run, e, force, json.dumps(overrides), f"{e}__{name}" if name else "", seed_list, lr_list)
+                    for e in exps]
+            for r in train_experiment.starmap(jobs):
                 print(r)
         elif s == "report":
             md = make_report.remote(run)

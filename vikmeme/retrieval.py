@@ -8,9 +8,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from urllib.parse import quote
 
 import requests
 
@@ -33,25 +34,37 @@ class _Cached:
 
     def get(self, key: str):
         p = self._path(key)
-        if p.exists():
+        try:
             return json.loads(p.read_text(encoding="utf-8"))
-        return None
+        except (FileNotFoundError, json.JSONDecodeError):
+            return None
 
     def put(self, key: str, value) -> None:
-        self._path(key).write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
+        # Atomic write (temp file + rename): safe when several threads fetch the same key.
+        p = self._path(key)
+        tmp = p.with_suffix(f".{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, p)
 
 
 class _Throttle:
-    """At most one request per `interval` seconds (per client)."""
+    """At most one request per `interval` seconds per client, shared safely across threads."""
 
     def __init__(self, interval: float):
-        self.interval, self.last = interval, 0.0
+        self.interval, self.next_slot = interval, 0.0
+        self.lock = threading.Lock()
 
     def wait(self) -> None:
-        dt = time.monotonic() - self.last
-        if dt < self.interval:
-            time.sleep(self.interval - dt)
-        self.last = time.monotonic()
+        with self.lock:
+            now = time.monotonic()
+            slot = max(now, self.next_slot)
+            self.next_slot = slot + self.interval
+        if slot > now:
+            time.sleep(slot - now)
+
+
+RETRIES = {"n": 0}            # rate-limit/server-error retries so far (printed in progress lines)
+_RETRY_LOCK = threading.Lock()
 
 
 def _request_with_retry(fn, retries: int = 5, backoff: float = 2.0, throttle: _Throttle | None = None):
@@ -66,7 +79,9 @@ def _request_with_retry(fn, retries: int = 5, backoff: float = 2.0, throttle: _T
                 delay = float(retry_after) if retry_after.isdigit() else backoff * 2 ** attempt
                 if attempt == retries - 1:
                     raise requests.HTTPError(f"HTTP {r.status_code}")
-                time.sleep(min(delay, 60))
+                with _RETRY_LOCK:
+                    RETRIES["n"] += 1
+                time.sleep(min(delay, 30))
                 continue
             r.raise_for_status()
             return r.json()
@@ -76,44 +91,99 @@ def _request_with_retry(fn, retries: int = 5, backoff: float = 2.0, throttle: _T
             time.sleep(backoff * 2 ** attempt)
 
 
+def wiki_names(entities: dict, max_wiki: int) -> list[str]:
+    """The entity names worth a Wikipedia lookup: named people, places, organisations and events."""
+    names = [e["name"].strip() for e in entities.get("entities", [])
+             if isinstance(e, dict) and isinstance(e.get("name"), str) and e["name"].strip()
+             and e.get("kind") in ("person", "place", "organization", "event")]
+    return names[:max_wiki]
+
+
+def _title_variants(name: str) -> list[str]:
+    """The name as given, plus a Title-Cased variant (the VLM sometimes writes names in lower case)."""
+    titled = " ".join(w[:1].upper() + w[1:] for w in name.split())
+    return [name] if titled == name else [name, titled]
+
+
 class WikiClient:
-    """Vietnamese Wikipedia: takes the best search hit for a name and returns its lead summary."""
+    """Vietnamese Wikipedia: the lead section of the page whose TITLE matches an entity name.
+
+    Lookups are by exact title, following Wikipedia's own redirects (so aliases such as
+    "Sơn Tùng" reach "Sơn Tùng M-TP"). Disambiguation pages are skipped. `prefetch` sends 20 names
+    per request, so a whole run needs only a few dozen requests. Full-text search is NOT used:
+    Wikimedia rate-limits it heavily (HTTP 429), which made retrieval take a very long time.
+    """
 
     API = "https://vi.wikipedia.org/w/api.php"
-    SUMMARY = "https://vi.wikipedia.org/api/rest_v1/page/summary/{}"
+    BATCH = 20  # the API returns at most 20 intro extracts per request
 
-    def __init__(self, cache_dir: str | Path, max_chars: int = 400, min_interval: float = 1.0):
-        self.cache = _Cached(cache_dir, "wiki")
+    def __init__(self, cache_dir: str | Path, max_chars: int = 400, min_interval: float = 0.2):
+        self.cache = _Cached(cache_dir, "wiki3")
         self.max_chars = max_chars
         self.throttle = _Throttle(min_interval)
         self.s = requests.Session()
         self.s.headers["User-Agent"] = user_agent()
         self.n_failed = 0
+        self.n_requests = 0
+        self._lock = threading.Lock()
+
+    def _fetch(self, titles: list[str]) -> dict[str, dict | None]:
+        """Requested title -> page (None if missing). Raises on network failure."""
+        res = _request_with_retry(lambda: self.s.get(self.API, params={
+            "action": "query", "titles": "|".join(titles), "prop": "extracts|pageprops",
+            "ppprop": "disambiguation", "exintro": 1, "explaintext": 1, "exlimit": self.BATCH,
+            "redirects": 1, "format": "json", "formatversion": 2}, timeout=30), throttle=self.throttle)
+        with self._lock:
+            self.n_requests += 1
+        q = res.get("query", {})
+        alias = {m["from"]: m["to"] for m in q.get("normalized", []) + q.get("redirects", [])}
+        pages = {p.get("title"): p for p in q.get("pages", [])}
+        out = {}
+        for t in titles:
+            cur = t
+            for _ in range(4):  # normalisation, then up to a few redirect hops
+                cur = alias.get(cur, cur)
+            p = pages.get(cur)
+            ok = (p is not None and not p.get("missing") and not p.get("invalid")
+                  and "disambiguation" not in (p.get("pageprops") or {}) and (p.get("extract") or "").strip())
+            out[t] = p if ok else None
+        return out
+
+    def prefetch(self, names) -> None:
+        """Look up every not-yet-cached name, in batches. Failed batches are not cached (retried next run)."""
+        todo = []
+        seen = set()
+        for n in names:
+            key = n.strip().lower()
+            if key and key not in seen and self.cache.get(key) is None:
+                seen.add(key)
+                todo.append(n.strip())
+        variants = {n: _title_variants(n) for n in todo}
+        titles = sorted({t for v in variants.values() for t in v})
+        found: dict[str, dict | None] = {}
+        for i in range(0, len(titles), self.BATCH):
+            chunk = titles[i:i + self.BATCH]
+            try:
+                found.update(self._fetch(chunk))
+            except Exception as e:  # network trouble must not kill the whole stage
+                with self._lock:
+                    self.n_failed += len(chunk)
+                print(f"[wiki] batch of {len(chunk)} titles failed: {type(e).__name__}")
+        for n, vs in variants.items():
+            if any(t not in found for t in vs):
+                continue  # a batch failed: leave uncached
+            page = next((found[t] for t in vs if found[t] is not None), None)
+            out = {} if page is None else {"title": page["title"],
+                                           "extract": page["extract"].strip()[: self.max_chars]}
+            self.cache.put(n.lower(), out)
 
     def lookup(self, name: str) -> dict | None:
         key = name.strip().lower()
         cached = self.cache.get(key)
-        if cached is not None:
-            return cached or None  # {} = cached miss
-        try:
-            res = _request_with_retry(lambda: self.s.get(self.API, params={
-                "action": "query", "list": "search", "srsearch": name, "srlimit": 1,
-                "format": "json", "utf8": 1}, timeout=15), throttle=self.throttle)
-            hits = res.get("query", {}).get("search", [])
-            if not hits:
-                self.cache.put(key, {})
-                return None
-            title = hits[0]["title"]
-            summ = _request_with_retry(lambda: self.s.get(
-                self.SUMMARY.format(quote(title.replace(" ", "_"), safe="")), timeout=15),
-                throttle=self.throttle)
-            out = {"title": title, "extract": (summ.get("extract") or "")[: self.max_chars]}
-        except Exception as e:  # network trouble must not kill the whole stage (failures are not cached)
-            self.n_failed += 1
-            print(f"[wiki] lookup failed for {name!r}: {e}")
-            return None
-        self.cache.put(key, out)
-        return out
+        if cached is None:
+            self.prefetch([name])
+            cached = self.cache.get(key)
+        return cached or None  # {} = cached miss; None = lookup failed
 
 
 class SerperClient:
@@ -128,9 +198,10 @@ class SerperClient:
         self.num, self.max_chars = num, max_chars
         self.s = requests.Session()
         self.s.headers.update({"X-API-KEY": api_key, "Content-Type": "application/json"})
-        self.throttle = _Throttle(0.2)
+        self.throttle = _Throttle(0.1)
         self.n_calls = 0
         self.n_failed = 0
+        self._lock = threading.Lock()
 
     def search(self, query: str) -> list[dict]:
         key = f"{query.strip().lower()}|{self.num}"
@@ -140,9 +211,11 @@ class SerperClient:
         try:
             res = _request_with_retry(lambda: self.s.post(self.URL, json={
                 "q": query, "gl": "vn", "hl": "vi", "num": self.num}, timeout=20), throttle=self.throttle)
-            self.n_calls += 1
+            with self._lock:
+                self.n_calls += 1
         except Exception as e:  # the message never contains the API key (it is only in a header)
-            self.n_failed += 1
+            with self._lock:
+                self.n_failed += 1
             print(f"[serper] search failed for {query!r}: {type(e).__name__}")
             return []
         out = []
@@ -172,9 +245,7 @@ def gather_evidence(
 
     wiki_hits = []
     if wiki is not None:
-        names = [e["name"] for e in entities.get("entities", [])
-                 if e.get("name") and e.get("kind") in ("person", "place", "organization", "event")]
-        for name in names[:max_wiki]:
+        for name in wiki_names(entities, max_wiki):
             hit = wiki.lookup(name)
             if hit and hit["extract"]:
                 wiki_hits.append({"entity": name, **hit})
@@ -206,3 +277,26 @@ def format_evidence(ev: dict, sources: tuple[str, ...]) -> str:
             if snippets:
                 parts.append(f"Tìm kiếm \"{q['query']}\": {snippets}")
     return "\n".join(parts)
+
+
+def gather_evidence_parallel(items, slang_map, toxic_lex, wiki, serper, max_wiki, max_queries,
+                             workers: int = 8, progress_every: int = 50, on_progress=None) -> list[dict]:
+    """Run `gather_evidence` for many memes concurrently. `items` is a list of (ocr, entities).
+
+    The output order equals the input order. The per-client throttles keep the overall request
+    rate polite.
+    """
+    results: list = [None] * len(items)
+    done = 0
+
+    def work(k):
+        ocr, ents = items[k]
+        return k, gather_evidence(ocr, ents, slang_map, toxic_lex, wiki, serper, max_wiki, max_queries)
+
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        for k, ev in ex.map(work, range(len(items))):
+            results[k] = ev
+            done += 1
+            if on_progress and done % progress_every == 0:
+                on_progress(done)
+    return results

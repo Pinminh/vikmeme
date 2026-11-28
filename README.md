@@ -13,7 +13,7 @@ The method itself, and why it is designed this way, is explained in [docs/METHOD
 | Item | Notes |
 |---|---|
 | Python ≥ 3.11 | Only to run the `modal` command-line client. |
-| A Modal account | <https://modal.com>. GPU types L4 / L40S are used, and H100 is optional. |
+| A Modal account | <https://modal.com>. The GPU stages use H100 by default (set `VIKMEME_VLM_GPU` / `VIKMEME_FEAT_GPU` to change it). |
 | A Serper API key | <https://serper.dev>. Free credits on sign-up are enough: the full run uses at most about 1,600 queries. |
 | The ViHarMe sample data | The folder with `train.json`, `dev.json`, `test.json` and `images/` (535 memes). **Never commit it.** |
 
@@ -48,15 +48,13 @@ modal run modal_app.py --stage upload --data-dir /path/to/sample-data
 > If you use several Modal profiles, put `MODAL_PROFILE=<name>` in front of each command, or run
 > `modal profile activate <name>` once.
 
-## 2. Smoke test first (about 45–60 minutes the first time, a few dollars)
+## 2. Smoke test first (about 15–20 minutes the first time, mostly image builds and model downloads)
 
 The smoke test runs every stage on **8 memes per split**, with a small VLM (Qwen3-VL-2B) and 1 epoch. Its numbers mean nothing. It only proves that the whole pipeline works on your account before you spend money on the full run.
 
 ```bash
-VIKMEME_VLM_GPU=L4 modal run modal_app.py --stage all --run smoke
+modal run modal_app.py --stage all --run smoke
 ```
-
-On Windows PowerShell, set the variable first: `$env:VIKMEME_VLM_GPU="L4"; modal run modal_app.py --stage all --run smoke`.
 
 Most of the time goes to one-off image builds and model downloads (BLIP-2 4.7 GB, Qwen3-VL), which are cached on the Volume for the full run. It ends by printing a small table and saving it to `results/smoke/summary.md`. If any stage fails, see [Troubleshooting](#8-troubleshooting).
 
@@ -73,30 +71,55 @@ modal run modal_app.py --stage all --run full
 | # | Command | What it does | Hardware / time (approx.) |
 |---|---|---|---|
 | 1 | `modal run modal_app.py --stage kb --run full` | Downloads ViLexNorm, ViHOS and ViHSD, and builds `slang.json` and `toxic.json`. These are shared by all runs. | CPU, about 2 min |
-| 2 | `modal run modal_app.py --stage entities --run full` | Qwen3-VL-8B lists the entities and search queries for each meme. | L40S, about 10 min (first run also downloads the model, about 17 GB) |
-| 3 | `modal run modal_app.py --stage retrieve --run full` | Lexicon matching, Vietnamese Wikipedia and Serper search. Uses ≤3 Serper queries per meme, and the responses are cached. | CPU, about 15 min |
-| 4 | `modal run modal_app.py --stage notes --run full` | Qwen3-VL-8B writes the context notes. There are **6 variants**: noret, full, and minus_{slang,toxic,wiki,web}. | L40S, about 30 min |
-| 5 | `modal run modal_app.py --stage features --run full` | Frozen BLIP-2 and ViSoBERT features, cached as `.pt` files. | L4, about 10 min |
-| 6 | `modal run modal_app.py --stage train --run full` | 13 experiments × 5 seeds × 3 learning rates. The experiments run in parallel containers. | CPU, about 15 min |
+| 2 | `modal run modal_app.py --stage entities --run full` | Qwen3-VL-8B lists the entities and search queries for each meme. | H100, about 3 min (the first run also downloads the model, about 17 GB) |
+| 3 | `modal run modal_app.py --stage retrieve --run full` | Lexicon matching, Vietnamese Wikipedia and Serper search. Wikipedia is looked up by exact title in batches of 20; ≤3 Serper queries per meme. All responses are cached. | CPU, about 4–5 min (measured: 262 s) |
+| 4 | `modal run modal_app.py --stage notes --run full` | Qwen3-VL-8B writes the context notes. There are **6 variants**: noret, full, and minus_{slang,toxic,wiki,web}. All 3,210 notes go to vLLM as one batch. | H100, about 6 min (measured: 3 min of generation + model load) |
+| 5 | `modal run modal_app.py --stage features --run full` | Frozen BLIP-2 and ViSoBERT features, cached as `.pt` files. | H100, about 1–2 min |
+| 6 | `modal run modal_app.py --stage train --run full` | 13 experiments, 1 seed, 1 lr (see `--seeds`/`--lr`). The experiments run in parallel containers. | CPU, about 1 min |
 | 7 | `modal run modal_app.py --stage report --run full` | Builds the results tables. | CPU, about 1 min |
+
+Measured on 2026-11-28: stages 3–7 took **12.5 minutes** in total, with a warm model cache on the Volume.
 
 Useful options:
 - `--only E1_memeblip2,E6_full` trains only those experiments (stage `train`).
 - `--force` redoes a stage even if its outputs exist. Do this after changing a prompt or the code that affects it.
-- `VIKMEME_VLM_GPU=H100` makes the VLM stages faster.
+- **Seeds and learning rate.** Training uses **one seed (0) and one lr (1e-4)** by default. Add more only if you want them:
+  `--seeds 0,1,2` and/or `--lr 5e-5,1e-4,3e-4` (stage `train`). With several lrs, the report picks the lr by mean dev AUROC.
+- `VIKMEME_VLM_GPU=<type>` / `VIKMEME_FEAT_GPU=<type>` change the GPU (default H100).
 - `VIKMEME_VOLUME=<name>` uses a different Volume.
 
-## 4. Tuning our method (optional, after `train`)
+### 3b. Reuse the knowledge and features instead of regenerating them
+
+Stages 1–5 (KB, entities, retrieval, notes, features) only need to run **once**. On the same Modal
+account they are skipped automatically afterwards, so later work is just `train` + `report` (minutes, CPU).
+
+To hand them to someone with **another Modal account** (so both use identical notes and features, and
+the web results do not drift):
 
 ```bash
-modal run modal_app.py --stage sweep --run full --only E6_full --trials 60
-modal run modal_app.py --stage report --run full
+# on the account that ran the pipeline: downloads lexicons, entities, evidence, notes and features
+modal run modal_app.py --stage export --run full            # -> artifacts/full/  (zip and share it)
+
+# on the other account (after `--stage upload` of the dataset):
+modal run modal_app.py --stage import --run full --data-dir artifacts/full
+modal run modal_app.py --stage train,report --run full      # starts directly at training
 ```
 
-This runs a random search over head and training hyper-parameters, scored on **dev** only. It then
-runs the best configuration on 5 seeds as the extra row `E6_full_tuned`. Read
-[docs/TUNING.md](docs/TUNING.md) before running it: it lists the ranges, explains how to read the
-result, and covers what *not* to do (never choose by test).
+`artifacts/` is git-ignored because it is derived from the dataset; share it the same way as the data.
+
+## 4. Tuning our method by hand (after `train`)
+
+You choose the settings and the seeds; nothing is searched automatically. Each settings set gets a name
+and its own row in the report:
+
+```bash
+modal run modal_app.py --stage train,report --run full --only E6_full --params "d=512,p_pre=0.6" --name small_head --seeds 0,1,2
+```
+
+Each run takes about a minute on CPU. The report's first table shows **dev** results, which is what you
+choose settings with. Read [docs/TUNING.md](docs/TUNING.md) first: it lists every setting with its
+default and values to try, how many seeds to use, a step-by-step routine, and what *not* to do
+(never choose by test).
 
 ## 5. Getting the results
 
@@ -114,7 +137,7 @@ Columns in `summary.md`:
 - AUROC
 - type/target macro F1, computed on gold-harmful memes only
 
-Every value is the mean ± std over 5 seeds, at the learning rate selected on **dev** AUROC. A second table gives the mean **knowledge-gate** value on harmful and on harmless memes, which you can use in the analysis section.
+With the default single seed each value is that run's number (std 0). If you train with `--seeds 0,1,2,...` the values become mean ± std over those seeds, at the learning rate selected on **dev** AUROC. A second table gives the mean **knowledge-gate** value on harmful and on harmless memes, which you can use in the analysis section.
 
 ## 6. The experiments (what goes in the report)
 
@@ -145,7 +168,6 @@ The main claims to check are E6 > E1 (the method beats MemeBLIP2) and E6 > E3 (t
 /runs/<run>/knowledge/notes_<variant>.jsonl     context notes (+ raw VLM output, removed verdict sentences)
 /runs/<run>/features/*.pt                       cached frozen features
 /runs/<run>/results/<experiment>/seed*_lr*.json per-run metrics + test predictions
-/runs/<run>/results/sweeps/<experiment>/        tuning trials (dev numbers only)
 /runs/<run>/results/summary.{md,csv}            final tables
 ```
 
@@ -171,7 +193,7 @@ Browse it with `modal volume ls vikmeme /runs/full`.
 
 | File | Contents |
 |---|---|
-| `modal_app.py` | Modal images, Volume and stages, plus the CLI (`--stage`, `--run`, `--only`, `--force`, `--trials`, `--sweep-seed`). |
+| `modal_app.py` | Modal images, Volume and stages, plus the CLI (`--stage`, `--run`, `--only`, `--force`, `--seeds`, `--lr`, `--params`, `--name`). |
 | `vikmeme/config.py` | The `smoke` and `full` run profiles (VLM, seeds, learning rates, epochs, note variants). |
 | `vikmeme/data.py` | ViHarMe loading, type grouping (11 → 5), target labels. |
 | `vikmeme/lexicon.py` | Slang map (ViLexNorm alignment), toxic lexicon (ViHOS + ViHSD), n-gram matching. |
@@ -182,5 +204,4 @@ Browse it with `modal volume ls vikmeme /runs/full`.
 | `vikmeme/model.py` | MemeBLIP2 head + gated knowledge fusion + multi-task heads. |
 | `vikmeme/train.py`, `metrics.py`, `report.py` | Training loop, metrics, result tables. |
 | `vikmeme/experiments.py` | The experiment grid (E1–E10). |
-| `vikmeme/tuning.py` | Hyper-parameter search space, defaults, and the trial objective (see docs/TUNING.md). |
 | `tests/test_core.py` | Offline unit tests: `modal run modal_app.py --stage test`. |

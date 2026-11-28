@@ -14,9 +14,8 @@ from vikmeme.model import HeadConfig, ViKMemeBLIP2, multitask_loss
 from vikmeme.notes import parse_entities, sanitize_note
 from vikmeme.prompts import entity_prompt, note_prompt
 from vikmeme.report import summarize, write_tables
-from vikmeme.retrieval import format_evidence, gather_evidence
+from vikmeme.retrieval import _Cached, _Throttle, format_evidence, gather_evidence, gather_evidence_parallel
 from vikmeme.train import TrainConfig, build_tensors, split_overrides, train_one
-from vikmeme.tuning import DEFAULTS, SEARCH_SPACE, sample_trials, trial_score
 
 
 # ------------------------------------------------------------------ data
@@ -233,23 +232,17 @@ def test_best_threshold_prefers_dev_optimum():
     assert best_threshold([0, 1], [0.1, 0.9]) == 0.5     # ties broken towards 0.5
 
 
-def test_search_space_and_sampling():
-    trials = sample_trials(20, seed=1)
-    assert trials[0] == DEFAULTS and len(trials) == 20
-    assert len({tuple(sorted(t.items())) for t in trials}) == 20           # no duplicates
-    assert trials == sample_trials(20, seed=1)                              # deterministic
-    for t in trials:
-        lo, hi = SEARCH_SPACE["lr"][1:]
-        assert lo <= t["lr"] <= hi
-        train_kw, head_kw = split_overrides(t)                              # every key is valid
-        assert set(train_kw) | set(head_kw) == set(t)
-    no_k = sample_trials(5, seed=0, has_knowledge=False, multitask=False)
-    assert all("p_know_drop" not in t and "lambda_type" not in t for t in no_k)
+def test_custom_settings_are_validated():
+    train_kw, head_kw = split_overrides({"lr": 3e-4, "epochs": 20, "d": 512, "p_pre": 0.6,
+                                         "class_weight": "sqrt", "gate_lr_mult": 10.0})
+    assert set(train_kw) == {"lr", "epochs", "class_weight", "gate_lr_mult"} and set(head_kw) == {"d", "p_pre"}
     with pytest.raises(KeyError):
         split_overrides({"not_a_param": 1})
+    with pytest.raises(KeyError):
+        split_overrides({"fusion": "concat"})      # architecture choices are experiments, not settings
 
 
-def test_sweep_trial_runs_with_sampled_params():
+def test_custom_settings_train_and_report(tmp_path):
     splits, feats = {}, {}
     for k, (name, n) in enumerate((("train", 30), ("dev", 12), ("test", 12))):
         splits[name], f = _fake_split(n, k)
@@ -258,14 +251,22 @@ def test_sweep_trial_runs_with_sampled_params():
     exp = EXPERIMENTS["E6_full"]
     data = {k: build_tensors(v, feats, exp) for k, v in splits.items()}
     from dataclasses import replace
-    results = []
-    for t in sample_trials(3, seed=7):
-        train_kw, head_kw = split_overrides({**t, "epochs": 2})
+
+    from vikmeme.report import load_results
+    settings = {"d": 64, "p_pre": 0.6, "class_weight": "sqrt", "epochs": 2}
+    for row, over in (("E6_full", {}), ("E6_full__small", settings)):
+        train_kw, head_kw = split_overrides({"epochs": 2, **over})
         r = train_one(exp, data, seed=0, tc=replace(TrainConfig(), **train_kw), head_overrides=head_kw)
-        assert 0.05 <= r["dev_threshold"] <= 0.95 and "test_at_dev_threshold" in r
-        results.append(r)
-    f1, au = trial_score(results)
-    assert 0.0 <= f1 <= 1.0
+        assert 0.05 <= r["dev_threshold"] <= 0.95
+        r.update(experiment=row, base_experiment="E6_full", overrides=over)
+        (tmp_path / row).mkdir()
+        (tmp_path / row / "seed0_lr0.0001.json").write_text(json.dumps(r, default=float))
+    assert r["head_config"]["d"] == 64 and r["class_weight_mode"] == "sqrt"
+    rows = summarize(load_results(tmp_path))
+    assert [x["experiment"] for x in rows] == ["E6_full", "E6_full__small"]
+    assert "[settings: small]" in rows[1]["description"]
+    md = write_tables(rows, tmp_path)
+    assert "Table 0 - DEV" in md and '"p_pre": 0.6' in md
 
 
 def test_knowledge_dropout_only_in_training():
@@ -293,3 +294,71 @@ def test_gate_learns_with_lr_multiplier():
     moved_1, moved_30 = abs(gates[1.0] - init), abs(gates[30.0] - init)
     assert moved_1 < 0.005                          # without the multiplier the gate barely moves
     assert moved_30 > 5 * moved_1 and moved_30 > 0.005   # with it, the gate is actually trained
+
+
+def test_parallel_evidence_keeps_order_and_matches_serial():
+    items = [(f"ko biết {i}", {"entities": [{"name": f"N{i}", "kind": "person"}], "search_queries": [f"q{i}"]})
+             for i in range(20)]
+    slang = {"ko": {"standard": "không"}}
+    par = gather_evidence_parallel(items, slang, {}, _FakeWiki(), _FakeSerper(), 3, 3, workers=8)
+    ser = [gather_evidence(o, e, slang, {}, _FakeWiki(), _FakeSerper(), 3, 3) for o, e in items]
+    assert par == ser
+
+
+def test_cache_roundtrip_and_throttle(tmp_path):
+    import time
+    c = _Cached(tmp_path, "x")
+    assert c.get("k") is None
+    c.put("k", {"a": "ă"})
+    assert c.get("k") == {"a": "ă"}
+    c._path("bad").write_text("{not json")
+    assert c.get("bad") is None                      # a half-written file is treated as a miss
+    t, start = _Throttle(0.05), time.monotonic()
+    for _ in range(5):
+        t.wait()
+    assert time.monotonic() - start >= 0.19          # 5 requests, at least 4 intervals apart
+
+
+def test_wiki_batched_title_lookup(tmp_path):
+    """Exact-title lookup: redirects followed, title-case fallback, disambiguation and missing pages skipped."""
+    from vikmeme.retrieval import WikiClient
+
+    class _Resp:
+        status_code = 200
+        headers = {}
+
+        def __init__(self, data):
+            self.data = data
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self.data
+
+    calls = []
+
+    class _Session:
+        headers = {}
+
+        def get(self, url, params, timeout):
+            titles = params["titles"].split("|")
+            calls.append(titles)
+            return _Resp({"query": {
+                "normalized": [{"from": "sơn tùng", "to": "Sơn tùng"}],
+                "redirects": [{"from": "Sơn Tùng", "to": "Sơn Tùng M-TP"}],
+                "pages": [
+                    {"title": "Sơn Tùng M-TP", "extract": "Ca sĩ Việt Nam."},
+                    {"title": "Sơn tùng", "missing": True},
+                    {"title": "Hà Nội", "extract": "Thủ đô.", "pageprops": {"disambiguation": ""}},
+                    {"title": "Không Có", "missing": True},
+                ]}})
+
+    w = WikiClient(tmp_path, min_interval=0.0)
+    w.s = _Session()
+    w.prefetch(["sơn tùng", "Hà Nội", "Không Có", "sơn tùng"])
+    assert len(calls) == 1                                   # one batched request for all names
+    assert w.lookup("Sơn Tùng")["title"] == "Sơn Tùng M-TP"  # via title-case + redirect, served from cache
+    assert w.lookup("hà nội") is None                         # disambiguation page skipped
+    assert w.lookup("Không Có") is None                       # missing page = cached miss
+    assert len(calls) == 1

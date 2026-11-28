@@ -1,92 +1,176 @@
-# Hyper-parameter tuning guide (ViK-MemeBLIP2)
+# Hand-tuning guide (ViK-MemeBLIP2)
 
-This guide is for the teammates who tune our method (**E6_full**). Only the **head and training**
-settings are tuned. The knowledge pipeline (VLM notes, retrieval, encoders) stays fixed, so every
-trial reuses the cached features and takes seconds on a CPU.
+This guide is for the teammate who runs the experiments. **You** choose every setting and every seed;
+nothing is searched automatically. Each settings set you try becomes one row in the results tables, so
+you can see step by step whether a change helps.
 
-## 1. How to run it
+Only the **model head and training** are tuned. The knowledge pipeline (VLM notes, retrieval, the frozen
+BLIP-2 and ViSoBERT encoders) stays fixed and is cached on the Volume, so one training run takes about
+**a minute on CPU** and costs almost nothing.
 
-Run the full pipeline (README section 3) up to and including the `features` stage first. Then:
+---
+
+## 1. Before you start
+
+The pipeline must have run once up to the `features` stage (README section 3), or you imported a
+shared export (README section 3b). Check that a plain training run works:
 
 ```bash
-# 60-trial random search on DEV, then a 5-seed final run of the best config (saved as E6_full_tuned)
-modal run modal_app.py --stage sweep --run full --only E6_full --trials 60
+modal run modal_app.py --stage train,report --run full --only E6_full --seeds 0,1,2
+```
 
-# Rebuild the tables. The tuned row appears right below E6_full.
-modal run modal_app.py --stage report --run full
+This gives you the **reference row** `E6_full` (default settings). Everything you try later is compared
+against it.
+
+## 2. Trying a settings set
+
+```bash
+modal run modal_app.py --stage train,report --run full --only E6_full \
+    --params "d=512,p_pre=0.6" --name small_head --seeds 0,1,2
 ```
 
 | Option | Meaning |
 |---|---|
-| `--trials N` | Number of configurations. Trial 0 is always the default config. 60 is a good budget; above about 150 the dev set starts to overfit (see section 4). |
-| `--sweep-seed K` | Seed for drawing the configurations. Use a different K for a fresh batch of configs (but see section 4). |
-| `--only E6_full,E8_concat` | Tune several experiments, one after the other. |
-| `--force` | Re-run trials that already exist. |
+| `--only E6_full` | Which model to train. See the name list in section 7. You can give several, comma-separated. |
+| `--params "k=v,k=v"` | Your settings (section 4). Anything you leave out keeps its default. Text values need no quotes: `class_weight=sqrt`. |
+| `--name small_head` | A short label for this settings set (letters, digits, `_`, `-`). Results go to the row `E6_full__small_head`. **Required with `--params`.** |
+| `--seeds 0,1,2` | Seeds to train. Default: seed 0 only. See section 5 for how many you need. |
+| `--lr 5e-5,1e-4` | Learning rate(s). You can also put `lr=...` inside `--params`. |
+| `--force` | Retrain even if results exist. With an existing name, it also replaces that name's old settings. |
 
-Each trial trains on the **sweep seeds** (0, 1, 2) and is scored on **dev only**:
+On **Windows PowerShell**, write the command on one line (no `\`); the double quotes around `--params`
+work the same.
 
-> **Objective** = mean over sweep seeds of **dev weighted F1**, at the decision threshold that maximises
-> dev weighted F1. **Tie-breaker:** mean dev AUROC.
+Rules the code enforces:
+- **One name = one settings set.** If you reuse a name with different settings, the run stops and asks
+  for a new name (or `--force`). Old results are never silently mixed with new ones.
+- **Adding seeds later is free.** Re-running the same `--params --name` with `--seeds 3,4` only trains
+  the missing seeds; the report then averages over all of them.
+- Unknown setting names are rejected (for example a typo like `p_pree`).
 
-Outputs:
-- **The ranking** is saved locally to `results/full/sweep_E6_full.json`, sorted best first, with all
-  parameters and dev scores. The top 10 are also printed in the terminal.
-- **Per-trial details** are on the Volume at `/runs/full/results/sweeps/E6_full/trial_XXX.json`
-  (dev numbers only; the sweep never sees test).
-- **The final run** of the best configuration on 5 seeds (0–4) goes to
-  `/runs/full/results/E6_full_tuned/`. The report shows it in two tables: one at threshold 0.5,
-  and one at the threshold tuned on dev.
+The train log prints **dev** numbers only. The report (`results/full/summary.md`) shows all tables.
 
-## 2. The search space and why each knob matters
+## 3. Reading the results
 
-All ranges are defined in `vikmeme/tuning.py` (`SEARCH_SPACE`). Edit that file to change them.
+`summary.md` starts with **Table 0 - DEV results**. **Use only Table 0 to decide** whether a change helped.
+The test tables (1 and 2) are for the final report.
 
-| Hyper-parameter | Range | Default | Why it can matter on ViHarMe |
+| Column | What it tells you |
+|---|---|
+| dev AUROC | How well the model ranks harmful above harmless, independent of the threshold. The most stable signal. |
+| dev F1 (w) @dev thr | Weighted F1 with the threshold tuned on dev. This is the number the paper's metric corresponds to. |
+| dev F1 (w) @0.5 | Same at a fixed 0.5 threshold. If it is much lower than the column before, the classes are unbalanced in the output (see `class_weight`). |
+| best epoch | The epoch kept (best dev AUROC). Tells you about the learning rate and epochs (section 6). |
+| seeds | How many seeds are averaged. |
+
+Below the test tables: **Table 3** (knowledge-gate values for harmful vs harmless memes) and the list of
+settings of every named row.
+
+## 4. The settings
+
+Defaults are what `E6_full` uses. "Try" lists sensible values; you may use others.
+
+### Optimisation
+
+| Setting | Default | Try | What it does |
 |---|---|---|---|
-| `lr` | log-uniform 3e-5 … 1e-3 | 1e-4 | With 350 training memes there are only about 11 steps per epoch, so the right lr depends heavily on the batch size and the number of epochs. |
-| `weight_decay` | {1e-4, 1e-3, 1e-2, 5e-2} | 1e-4 | The main regulariser of a ~10M-parameter head trained on 350 examples. |
-| `batch_size` | {16, 32, 64} | 32 | Smaller batches mean more updates and more noise. Both help on tiny datasets. |
-| `epochs` | {20, 30, 50} | 30 | Training length. The checkpoint is still chosen on dev AUROC every epoch, so longer runs cannot hurt much. |
-| `d` (shared dim) | {256, 512, 768, 1024} | 1024 | MemeBLIP2's 1024 was set for 5k memes. A smaller `d` reduces over-fitting and is a strong candidate for a large gain on small data. |
-| `n_proj_layers` | {1, 2} | 1 | One versus two residual projection layers. |
-| `p_proj` | {0, 0.1, 0.2, 0.3} | 0.1 | Dropout in the projection and adapter. |
-| `p_pre` | {0.2, 0.4, 0.6} | 0.4 | Dropout before the heads. |
-| `p_cls` | {0.1, 0.2, 0.4} | 0.2 | Dropout inside the MLP classifiers. |
-| `label_smoothing` | {0, 0.05, 0.1} | 0 | Annotator agreement on `label` is only κ ≈ 0.6–0.88, so softer targets can help. |
-| `rho` | uniform 0.1 … 0.6 | 0.2 | MemeBLIP2's adapter-mix ratio (how much of the adapter output replaces the projection). |
-| `gate_bias_init` | {−4, −2, −1, 0} | −2 | **Our method.** How "open" the knowledge gate starts: σ(−4)≈0.02, σ(0)=0.5. |
-| `p_know_drop` | {0, 0.1, 0.2, 0.3} | 0 | **Our method.** Drops a meme's whole knowledge vector during training, so the head cannot over-rely on noisy notes. |
-| `gate_lr_mult` | {1, 10, 30, 100} | 30 | **Our method.** The learning-rate multiplier for the gate. With Adam each step moves a parameter by about `lr`, so at lr=1e-4 with a ×1 multiplier the gate stays frozen at its start value. Watch Table 3: if the gate barely differs between harmful and harmless memes, it is not doing anything. |
-| `lambda_type` | {0, 0.1, 0.25, 0.5, 1} | 0.5 | Weight of the auxiliary harm-type loss (0 = off). |
-| `lambda_target` | {0, 0.1, 0.25, 0.5, 1} | 0.5 | Weight of the auxiliary target loss (0 = off). |
-| `class_weight` | {none, sqrt, inverse} | inverse | How strongly to up-weight the harmful class (harmless:harmful ≈ 2.5:1). |
-| *decision threshold* | 0.05 … 0.95 (step 0.01) | 0.5 | Picked on dev for every trial. On imbalanced data this is often worth several points of F1. |
+| `lr` | 1e-4 | 3e-5, 5e-5, 3e-4, 1e-3 | Step size. With 350 training memes there are only ~11 steps per epoch, so lr and `epochs` work together. |
+| `epochs` | 30 | 15, 20, 50 | Training length. The best dev epoch is kept anyway, so more epochs mostly costs time. |
+| `batch_size` | 32 | 16, 64 | Smaller = more (noisier) steps per epoch. |
+| `weight_decay` | 1e-4 | 1e-3, 1e-2, 5e-2 | L2-style regularisation; larger fights overfitting. |
+| `warmup_epochs` | 3 | 0, 1, 5 | Epochs of linear lr warm-up before cosine decay. |
 
-The knobs expected to matter most (this is a hypothesis; verify it in the ranking file) are `d`, `lr`,
-`weight_decay`, `p_pre`, `class_weight`, the decision threshold, and our two knowledge knobs. Check
-this against the ranking file: if the top 10 configs all share a value, that knob matters.
+### Model size and regularisation (350 training memes: small and well-regularised often wins)
 
-## 3. Reading the result
+| Setting | Default | Try | What it does |
+|---|---|---|---|
+| `d` | 1024 | 256, 512, 768 | Width of the projected features. Smaller = fewer parameters, less overfitting. |
+| `n_proj_layers` | 1 | 2 | Depth of each projection. |
+| `p_proj` | 0.1 | 0.0, 0.2, 0.3 | Dropout in the projections. |
+| `p_pre` | 0.4 | 0.2, 0.6 | Dropout before the classifier. |
+| `p_cls` | 0.2 | 0.1, 0.4 | Dropout inside the classifier. |
+| `label_smoothing` | 0.0 | 0.05, 0.1 | Softer targets; can help with noisy labels. |
+| `rho` | 0.2 | 0.1 – 0.6 | MemeBLIP2's mix between adapted and original features (higher = more adapter). |
 
-The question for the report is whether **E6_full_tuned** beats **E6_full** (defaults) on **test**
-weighted F1 in Table 2.
-- If it does, report E6_full_tuned as our final number, together with its hyper-parameters (listed
-  at the bottom of `summary.md`).
-- If it does not, the gain on dev was overfitting. Report the default E6_full and say that tuning
-  did not transfer. This is a legitimate finding on an 85-meme dev set.
+### Knowledge stream (our contribution)
 
-**State this in the report:** only our method was tuned, and E1 (the MemeBLIP2 baseline) uses the
-paper-style defaults. Readers should know that the E1-versus-E6_full_tuned gap includes the benefit
-of tuning. The E1-versus-E6_full gap (both at defaults) is the like-for-like comparison.
+| Setting | Default | Try | What it does |
+|---|---|---|---|
+| `gate_lr_mult` | 30 | 1, 10, 100 | How much faster the knowledge gate learns than the rest. At 1 the gate barely moves from its start value. |
+| `gate_bias_init` | -2.0 | -4, -1, 0 | Starting openness of the gate: sigmoid(-2) = 0.12, sigmoid(0) = 0.5. |
+| `p_know_drop` | 0.0 | 0.1, 0.2, 0.3 | Randomly hides the knowledge for a whole meme during training, so the model cannot lean on it blindly. |
 
-## 4. Do's and don'ts
+### Multi-task heads and class imbalance
 
-- **Never look at test to choose a configuration.** The sweep code only stores dev numbers.
-  Selecting by test numbers from the final runs makes the result invalid.
-- **Don't keep re-drawing batches** of 60 with new `--sweep-seed` values until the test number looks
-  good. Every extra batch is another chance to overfit dev. Decide the budget (for example, 60 trials)
-  before you start.
-- **Narrow, then stop.** If the top configs agree on some values, you may run one more sweep with
-  those values fixed: edit `SEARCH_SPACE` to single-element lists. Then stop.
-- **Cost.** One trial is 3 seeds on 2 CPUs, so 60 trials cost a few dollars. The trials run in
-  parallel and finish in a few minutes.
+| Setting | Default | Try | What it does |
+|---|---|---|---|
+| `lambda_type` | 0.5 | 0, 0.1, 0.25, 1.0 | Weight of the harm-type loss (harmful memes only). 0 switches the head off. |
+| `lambda_target` | 0.5 | 0, 0.1, 0.25, 1.0 | Weight of the harm-target loss. |
+| `class_weight` | inverse* | none, sqrt | Up-weights the rarer harmful class. `sqrt` is a milder version. |
+
+\* The MemeBLIP2 replica and the "+ Vietnamese encoder" model default to `none`, as in the original paper.
+
+Do not set `n_types`, `n_targets`, `d_img`, `d_txt`, `d_know`, `fusion` or `multitask`: they follow from
+the data and the chosen model.
+
+## 5. Seeds: how many?
+
+You decide. Some numbers to decide with: dev has 85 memes and test 100, so **one meme moves accuracy by
+about 1 point**, and in our first full run single-seed scores of similar models differed by up to ~5 points.
+
+- **Exploring** (is this direction promising at all?): 1 seed is fine.
+- **Deciding** between two settings that are close (under ~3 points apart on dev): use **3 or more
+  seeds**, the same seeds for both, and compare the mean ± std. If the gap is smaller than the std,
+  treat them as equal and keep the simpler one.
+- **Final numbers for the report**: 5 seeds (`--seeds 0,1,2,3,4`) for every row you report, including
+  the baseline, so all rows have the same number of seeds.
+
+## 6. A practical routine
+
+1. Train the reference row (section 1) with the seeds you will use for comparisons.
+2. **Change one thing at a time** (or one small group that belongs together, like `lr` + `epochs`).
+   Give each try a descriptive name: `lr3e-4`, `small_head`, `gate_fast`, `no_type_head`.
+3. Compare its Table 0 row with the reference. Keep the change only if dev improves clearly (section 5).
+4. Build on the best setting so far: the next try includes the kept changes plus one new one.
+5. Write a short log as you go (date, name, settings, dev AUROC, dev F1, decision). The settings are also
+   stored in every result file, but the reasons are not.
+6. Stop when a few rounds bring no clear gain. Then report the final row on **test** once.
+
+What to look at when choosing the next change:
+
+| You see (in Table 0 or the train log) | Try |
+|---|---|
+| best epoch is very early (1–5) | lower `lr`, or more regularisation (`weight_decay`, `p_pre`, smaller `d`) |
+| best epoch is the last one | higher `lr` or more `epochs` |
+| dev F1 @0.5 much lower than @dev thr | change `class_weight` (none ↔ sqrt ↔ inverse) |
+| large std across seeds | smaller `d`, more dropout, `label_smoothing`; and more seeds before deciding |
+| gate values in Table 3 equal for harmful and harmless | `gate_lr_mult` 100, `gate_bias_init` -1 or 0, `p_know_drop` 0.1–0.2 |
+| type/target F1 very low and binary scores drop with the heads on | lower `lambda_type` / `lambda_target` |
+
+## 7. Which models to tune, and what to write in the report
+
+Model names used by `--only`:
+
+| `--only` name | Model |
+|---|---|
+| `E1_memeblip2` | MemeBLIP2 replica (our baseline) |
+| `E2_visobert` | + Vietnamese text encoder (ViSoBERT) |
+| `E3_visobert_mt` | + harm-type/target heads, no knowledge |
+| `E4_note_noret` | + context notes written without retrieval |
+| `E5_evidence_only` | + raw retrieved evidence, no notes |
+| `E6_full` | **Full method** (retrieval-grounded notes, gated fusion) |
+| `E7a_minus_slang` … `E7d_minus_web` | Full method without one knowledge source |
+| `E8_concat` | Full method with concatenation instead of the gate |
+| `E9_no_mt` | Full method without the type/target heads |
+| `E10_qformer_img` | Full method with Q-Former image features |
+
+- The team decided to tune **only our method** (`E6_full`). The baseline keeps its published defaults.
+  Say so in the report ("hyper-parameters of our method were tuned by hand on the dev set; the baseline
+  uses the settings of the original paper"). If you have time, also giving the baseline a few `lr`
+  values makes the comparison stronger.
+- If you tune the full method, the ablation rows (without one source, concatenation, …) should be
+  re-run with **the same settings**, otherwise the ablations compare different training recipes:
+  `--only E7a_minus_slang,E7b_minus_toxic,E7c_minus_wiki,E7d_minus_web,E8_concat,E9_no_mt --params "<same>" --name <same>`.
+- **Never pick settings by looking at test numbers.** Choosing on test and then reporting test makes the
+  result invalid. Decide on Table 0, then report Tables 1–2.
+- Report how many settings sets you tried in total. It is honest and examiners ask.

@@ -20,3 +20,6 @@ __pycache__/
 *.pyc
 .venv/
 .pytest_cache/
+
+# exported knowledge/features (dataset-derived; share as a zip, do not commit)
+artifacts/
