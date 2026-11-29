@@ -135,6 +135,48 @@ typo and `others`) are merged into 5 groups:
 
 Target keeps its 5 classes. `local` and `individual` are tiny, so their scores are noisy.
 
+## 4b. The knowledge module as a plug-in: the MemeCLIP backbone
+
+The knowledge part of the model (the knowledge `Branch` plus the gate, `KnowledgeInjector` in
+`vikmeme/model.py`) only needs two inputs: the fused meme vector `f` and the cached note embedding
+`k`. Any backbone that fuses image and text into one vector can take it. To show that it is a
+**plug-in** and not something tuned to MemeBLIP2, we add the same module, with the same code and the
+same settings, to a second backbone: **MemeCLIP** (Shah et al., EMNLP 2024).
+
+```
+ image ─► CLIP ViT-L/14 (frozen, with visual proj) ─► Linear+Dropout ─► Adapter mix ─► L2 ─► v'
+ OCR   ─► CLIP text encoder (frozen, EOT token)    ─► Linear+Dropout ─► Adapter mix ─► L2 ─► t'
+                                                       f = v' ⊙ t'
+ note  ─► ViSoBERT ─► [ the SAME KnowledgeInjector ] ─► z = f + g ⊙ k'
+                                                       Dropout(0.4) → Linear → ReLU → Dropout(0.2)
+                                                       cosine classifier (scale 30), side heads
+```
+
+- **The MemeCLIP replica follows the official repo** (`MemeCLIP/code/MemeCLIP.py`, `models.py`, `configs.py`):
+  - CLIP image features with the visual projection, and text features at the end-of-text token
+    without the text projection. Both are 768-d.
+  - Projection: one `Linear(768→1024)` followed by `Dropout(0.1)`.
+  - Adapter: `Linear(c→c/4, no bias) → ReLU → Linear(c/4→c, no bias) → ReLU`, mixed as `0.2·A(x) + 0.8·x`, then L2-normalised.
+  - Fusion: element-wise product.
+  - Pre-output: `Dropout(0.4) → Linear → ReLU → Dropout(0.2)`.
+  - Classifier: **cosine classifier** with scale 30. Its weights start from CLIP's embeddings of
+    "a photo of a Benign Meme." / "a photo of a Harmful Meme.", mapped into image space through
+    the visual projection (`init_head_text_feat`). They are cached as `clip_prompts.pt`.
+  - Training uses the published recipe: AdamW with lr 1e-4 and wd 1e-4, batch 16, 10 epochs,
+    a constant learning rate and no gradient clipping. The checkpoint with the best dev AUROC is kept.
+- **CLIP's own English text encoder is kept for the OCR text.** This keeps the replica faithful.
+  Only the knowledge note goes through ViSoBERT, inside the module.
+- **The plug-in settings are identical on both backbones.** The knowledge Branch is MemeBLIP2-style
+  with ρ = 0.2. W_g starts at 0 and b_g at −2, the gate's learning rate is 30× the head's, and both
+  heads inject at d = 1024. Nothing is tuned for MemeCLIP.
+- **Side tasks.** The `type` and `target` heads are the same MLP classifiers as in MemeBLIP2. They
+  sit on the pre-output vector and use the same loss weights. The rows mirror the MemeBLIP2 ladder
+  (see the README).
+- **AUROC uses the logit margin.** Logits scaled by 30 can saturate P(harmful) to exactly 0 or 1
+  in float32, and the tied scores would then push AUROC towards 0.5. AUROC is therefore computed on
+  `logit_harmful − logit_harmless`. That margin ranks memes exactly like P(harmful), so the metric
+  is unchanged wherever P(harmful) does not saturate.
+
 ## 5. Training and evaluation protocol
 
 - The splits are the fixed ViHarMe splits: 350 / 85 / 100.
@@ -155,7 +197,7 @@ Target keeps its 5 classes. `local` and `individual` are tiny, so their scores a
   - Accuracy
   - weighted P/R/F1 (the same averaging as the ViHarMe paper and the team's baselines)
   - macro F1
-  - AUROC on P(harmful)
+  - AUROC on P(harmful) (computed on the logit margin, which ranks identically; see §4b)
   - type/target macro F1 on gold-harmful test memes
 
 ## 6. Deviations from the MemeBLIP2 paper (state these in the report)
@@ -167,6 +209,16 @@ Target keeps its 5 classes. `local` and `individual` are tiny, so their scores a
   cosine. We follow the §3 equations and use the MLP.
 - **Epochs and batch size** are adapted to the dataset size (see §5). E1 shares the exact protocol of
   our method, so the comparison is fair.
+
+**MemeCLIP replica deviations.**
+- Features are extracted once and cached, instead of being re-encoded every batch. The encoders are
+  frozen, so the numbers are the same, only faster.
+- CLIP is loaded through `transformers` (`openai/clip-vit-large-patch14`, the same weights as
+  `clip.load("ViT-L/14")`).
+- Dev is used for checkpoint selection. The official `main.py` validates on the test set, a bug
+  listed in CLAUDE.md.
+- The MemeCLIP recipe (10 epochs, batch 16, constant lr) is kept as published, so MemeCLIP rows
+  train for fewer steps than MemeBLIP2 rows. Each table compares rows of one backbone only.
 
 ## 7. Threats to validity (worth a paragraph in the report)
 

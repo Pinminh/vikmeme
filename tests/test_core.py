@@ -125,7 +125,8 @@ def test_parse_entities_tolerant():
 
 
 # ------------------------------------------------------------------ model / metrics / training
-@pytest.mark.parametrize("fusion,d_know,mt", [("none", None, False), ("gate", 768, True), ("concat", 768, True)])
+@pytest.mark.parametrize("fusion,d_know,mt", [("none", None, False), ("gate", 768, True), ("xgate", 768, True),
+                                               ("concat", 768, True)])
 def test_model_forward_and_loss(fusion, d_know, mt):
     m = ViKMemeBLIP2(HeadConfig(d_img=1408, d_txt=768, d_know=d_know, fusion=fusion, multitask=mt))
     b = 6
@@ -133,7 +134,7 @@ def test_model_forward_and_loss(fusion, d_know, mt):
     assert out["bin"].shape == (b, 2)
     if mt:
         assert out["type"].shape == (b, 5) and out["target"].shape == (b, 5)
-    if fusion == "gate":
+    if fusion in ("gate", "xgate"):
         assert out["gate"].shape == (b,) and (out["gate"] < 0.2).all()   # gate starts mostly closed
     y_type = torch.tensor([0, IGNORE, 1, IGNORE, 2, IGNORE])
     loss, parts = multitask_loss(out, torch.tensor([1, 0, 1, 0, 1, 0]), y_type, y_type)
@@ -150,6 +151,9 @@ def test_metrics():
     m = binary_metrics([0, 0, 1, 1], [0.1, 0.6, 0.7, 0.9])
     assert m["acc"] == 0.75 and m["auroc"] == 1.0
     assert math.isnan(binary_metrics([0, 0], [0.1, 0.2])["auroc"])
+    # Saturated probabilities tie; the logit margin keeps the ranking.
+    assert binary_metrics([0, 1, 1], [1.0, 1.0, 1.0])["auroc"] == 0.5
+    assert binary_metrics([0, 1, 1], [1.0, 1.0, 1.0], score=[40, 50, 60])["auroc"] == 1.0
     mc = multiclass_metrics([0, IGNORE, 1], [0, 3, 1])
     assert mc["n"] == 2 and mc["acc"] == 1.0
 
@@ -167,6 +171,9 @@ def _fake_split(n, seed):
                          for s in samples},
         "visobert_note_full": {s["image"]: torch.randn(768, generator=g) for s in samples},
         "blip2_text": {s["image"]: torch.randn(768, generator=g) for s in samples},
+        "clip_image": {s["image"]: torch.randn(768, generator=g) for s in samples},
+        "clip_text": {s["image"]: torch.randn(768, generator=g) + (2.0 if s["label"] == "harmful" else 0)
+                      for s in samples},
     }
     return samples, feats
 
@@ -213,7 +220,8 @@ def test_training_is_deterministic():
 
 def test_experiment_registry_consistent():
     from vikmeme.config import ALL_NOTE_VARIANTS, RUNS
-    valid = {"blip2_vit", "blip2_qformer", "blip2_text", "visobert_ocr", "visobert_evidence_full"} | {
+    valid = {"blip2_vit", "blip2_qformer", "blip2_text", "visobert_ocr", "visobert_evidence_full",
+             "clip_image", "clip_text", "clip_prompts"} | {
         f"visobert_note_{v}" for v in ALL_NOTE_VARIANTS}
     assert required_features(EXPERIMENTS) <= valid
     for run in RUNS.values():
@@ -362,3 +370,83 @@ def test_wiki_batched_title_lookup(tmp_path):
     assert w.lookup("hà nội") is None                         # disambiguation page skipped
     assert w.lookup("Không Có") is None                       # missing page = cached miss
     assert len(calls) == 1
+
+
+# ------------------------------------------------------------------ MemeCLIP backbone + plug-in
+def _fake_data(exp_name, sizes=(60, 21, 21)):
+    splits, feats = {}, {}
+    for k, (name, n) in enumerate(zip(("train", "dev", "test"), sizes)):
+        splits[name], f = _fake_split(n, k)
+        for key, table in f.items():
+            feats.setdefault(key, {}).update(table)
+    data = {k: build_tensors(v, feats, EXPERIMENTS[exp_name]) for k, v in splits.items()}
+    data["prompt_weight"] = torch.nn.functional.normalize(torch.randn(2, 1024), dim=-1)
+    return data
+
+
+@pytest.mark.parametrize("fusion,d_know,mt", [("none", None, False), ("gate", 768, True), ("concat", 768, True)])
+def test_memeclip_forward(fusion, d_know, mt):
+    from vikmeme.model import MemeCLIPHead
+    w = torch.nn.functional.normalize(torch.randn(2, 1024), dim=-1)
+    m = MemeCLIPHead(HeadConfig(d_img=768, d_txt=768, d_know=d_know, fusion=fusion, multitask=mt), w)
+    assert torch.allclose(m.head_bin.weight, w)            # cosine classifier starts from CLIP prompts
+    b = 5
+    out = m(torch.randn(b, 768), torch.randn(b, 768), torch.randn(b, 768) if d_know else None)
+    assert out["bin"].shape == (b, 2) and out["bin"].abs().max() <= 30.0 + 1e-4   # scale-30 cosine logits
+    assert ("type" in out) == mt
+    if fusion == "gate":
+        assert (out["gate"] < 0.2).all()
+    with pytest.raises(ValueError):
+        MemeCLIPHead(HeadConfig(d_img=768, d_txt=768), torch.randn(2, 512))
+
+
+def test_plugin_module_is_identical_on_both_backbones():
+    from vikmeme.model import KnowledgeInjector, MemeCLIPHead
+    cfg = HeadConfig(d_img=768, d_txt=768, d_know=768, fusion="gate", multitask=True)
+    a, b = ViKMemeBLIP2(replace_cfg(cfg, d_img=1408)), MemeCLIPHead(cfg)
+    assert isinstance(a.inject, KnowledgeInjector) and isinstance(b.inject, KnowledgeInjector)
+    n = lambda m: sum(p.numel() for p in m.parameters())
+    assert n(a.inject) == n(b.inject)                      # same size: d = 1024 on both backbones
+
+
+def replace_cfg(cfg, **kw):
+    from dataclasses import replace
+    return replace(cfg, **kw)
+
+
+def test_memeclip_training_recipe_and_learning():
+    from vikmeme.train import default_train_config
+    tc = default_train_config("memeclip", 30)
+    assert (tc.epochs, tc.batch_size, tc.lr, tc.schedule, tc.grad_clip) == (10, 16, 1e-4, "constant", None)
+    assert default_train_config("memeclip", 1).epochs == 1 and default_train_config("memeblip2", 30).epochs == 30
+    for name in ("memeclip", "memeclip_full"):
+        exp = EXPERIMENTS[name]
+        assert exp.backbone == "memeclip" and "clip_prompts" in required_features([name])
+        data = _fake_data(name, sizes=(40, 1, 1))
+        data["dev"] = data["test"] = data["train"]        # can the head fit its training set?
+        res = train_one(exp, data, seed=0, tc=replace_cfg(tc, lr=1e-3, epochs=40))
+        assert res["backbone"] == "memeclip" and len(res["test_predictions"]) == 40
+        assert res["test"]["auroc"] > 0.9
+    assert "type" in res["test"] and "gate" in res["test_predictions"][0]
+
+
+def test_memeclip_rows_mirror_memeblip2_rows():
+    pairs = {"E1_memeblip2": "memeclip", "E3_visobert_mt": "memeclip_mt", "E4_note_noret": "memeclip_note_noret",
+             "E5_evidence_only": "memeclip_evidence_only", "E6_full": "memeclip_full",
+             "E7a_minus_slang": "memeclip_minus_slang", "E7b_minus_toxic": "memeclip_minus_toxic",
+             "E7c_minus_wiki": "memeclip_minus_wiki", "E7d_minus_web": "memeclip_minus_web",
+             "E8_concat": "memeclip_concat", "E9_no_mt": "memeclip_no_mt"}
+    for b, c in pairs.items():
+        eb, ec = EXPERIMENTS[b], EXPERIMENTS[c]
+        assert (eb.know_feat, eb.fusion, eb.multitask, eb.class_weight) == (ec.know_feat, ec.fusion, ec.multitask,
+                                                                            ec.class_weight), c
+
+
+def test_xgate_is_meme_dependent_after_training():
+    """The content-aware gate must differ across memes; the old gate's tiny inputs keep it uniform."""
+    data = _fake_data("E6_full")
+    spread = {}
+    for name in ("E6_full", "blip2_full_xgate"):
+        r = train_one(EXPERIMENTS[name], data, seed=0, tc=TrainConfig(lr=3e-4, epochs=20))
+        spread[name] = np.std([p["gate"] for p in r["test_predictions"]])
+    assert spread["blip2_full_xgate"] > 5 * spread["E6_full"]

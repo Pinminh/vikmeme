@@ -92,6 +92,8 @@ def summarize(results: list[dict]) -> list[dict]:
             g = np.array(gates)
             row["gate_harmful"] = float(g[g[:, 1] == 1, 0].mean()) if (g[:, 1] == 1).any() else math.nan
             row["gate_harmless"] = float(g[g[:, 1] == 0, 0].mean()) if (g[:, 1] == 0).any() else math.nan
+            # spread across memes within one run (mean over seeds): 0 means every meme gets the same gate
+            row["gate_spread"] = float(np.mean([np.std([p["gate"] for p in r["test_predictions"]]) for r in runs]))
         if runs[0].get("overrides"):
             row["overrides"] = runs[0]["overrides"]
         rows.append(row)
@@ -136,9 +138,10 @@ def write_tables(rows: list[dict], out_dir: str | Path) -> str:
     gate_rows = [r for r in rows if "gate_harmful" in r]
     if gate_rows:
         lines += ["", "### Table 3 - mean knowledge-gate value on test memes", "",
-                  "| Experiment | harmful | harmless |", "|---|---|---|"]
+                  "| Experiment | harmful | harmless | spread across memes (std) |", "|---|---|---|---|"]
         for r in gate_rows:
-            lines.append(f"| {r['experiment']} | {r['gate_harmful']:.3f} | {r['gate_harmless']:.3f} |")
+            lines.append(f"| {r['experiment']} | {r['gate_harmful']:.3f} | {r['gate_harmless']:.3f} "
+                         f"| {r['gate_spread']:.4f} |")
     tuned = [r for r in rows if "overrides" in r]
     if tuned:
         lines += ["", "### Settings of the custom rows (everything else = defaults)", ""]

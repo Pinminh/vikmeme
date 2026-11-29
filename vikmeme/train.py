@@ -21,7 +21,7 @@ import torch
 from .data import IGNORE, binary_label, target_label, type_label
 from .experiments import Experiment
 from .metrics import best_threshold, binary_metrics, multiclass_metrics
-from .model import HeadConfig, ViKMemeBLIP2, multitask_loss
+from .model import HeadConfig, build_head, multitask_loss
 
 
 @dataclass(frozen=True)
@@ -38,6 +38,24 @@ class TrainConfig:
     # The knowledge gate starts nearly closed (bias -2). With Adam each step moves a parameter by about
     # lr, so at lr=1e-4 over ~330 steps the gate could never open. It gets its own, larger lr.
     gate_lr_mult: float = 30.0
+    schedule: str = "warmup_cosine"     # warmup_cosine (MemeBLIP2) | constant (MemeCLIP)
+    grad_clip: float | None = 1.0       # MemeBLIP2 clips at 1.0; MemeCLIP does not clip
+
+
+# Published MemeCLIP training (official configs.py / main.py): AdamW lr 1e-4, wd 1e-4, batch 16,
+# 10 epochs, constant lr, no grad clipping, checkpoint on best val AUROC.
+MEMECLIP_EPOCHS = 10
+
+
+def default_train_config(backbone: str, run_epochs: int) -> "TrainConfig":
+    """The training recipe of each backbone. `run_epochs` is the run's MemeBLIP2 epoch count; runs with
+    fewer epochs than MemeCLIP's 10 (the smoke run) cap MemeCLIP too."""
+    if backbone == "memeblip2":
+        return TrainConfig(epochs=run_epochs)
+    if backbone == "memeclip":
+        return TrainConfig(epochs=min(MEMECLIP_EPOCHS, run_epochs), batch_size=16, warmup_epochs=0,
+                           schedule="constant", grad_clip=None)
+    raise ValueError(f"unknown backbone {backbone!r}")
 
 
 TRAIN_KEYS = {f.name for f in fields(TrainConfig)}
@@ -85,7 +103,9 @@ def predict(model, t: dict, device: str) -> dict:
     model.eval()
     know = t["know"].to(device) if t["know"] is not None else None
     out = model(t["img"].to(device), t["txt"].to(device), know)
-    res = {"prob": torch.softmax(out["bin"], -1)[:, 1].cpu().numpy()}
+    res = {"prob": torch.softmax(out["bin"], -1)[:, 1].cpu().numpy(),
+           # logit margin: same ranking as prob, but no float32 saturation (MemeCLIP's scale-30 cosine logits)
+           "score": (out["bin"][:, 1] - out["bin"][:, 0]).cpu().numpy()}
     if "type" in out:
         res["type_pred"] = out["type"].argmax(-1).cpu().numpy()
         res["target_pred"] = out["target"].argmax(-1).cpu().numpy()
@@ -96,7 +116,7 @@ def predict(model, t: dict, device: str) -> dict:
 
 def evaluate(model, t: dict, device: str, threshold: float = 0.5) -> tuple[dict, dict]:
     pr = predict(model, t, device)
-    m = binary_metrics(t["y_bin"].numpy(), pr["prob"], threshold)
+    m = binary_metrics(t["y_bin"].numpy(), pr["prob"], threshold, score=pr["score"])
     if "type_pred" in pr:
         m["type"] = multiclass_metrics(t["y_type"].numpy(), pr["type_pred"], IGNORE)
         m["target"] = multiclass_metrics(t["y_target"].numpy(), pr["target_pred"], IGNORE)
@@ -129,8 +149,9 @@ def train_one(exp: Experiment, data: dict[str, dict], seed: int, tc: TrainConfig
         d_know=tr["know"].shape[1] if tr["know"] is not None else None,
         fusion=exp.fusion, multitask=exp.multitask,
     ), **(head_overrides or {}))
-    model = ViKMemeBLIP2(cfg).to(device)
-    gate_params = list(model.gate.parameters()) if hasattr(model, "gate") else []
+    model = build_head(exp.backbone, cfg, data.get("prompt_weight")).to(device)
+    gate = getattr(model.inject, "gate", None)
+    gate_params = list(gate.parameters()) if gate is not None else []
     gate_ids = {id(p) for p in gate_params}
     groups = [{"params": [p for p in model.parameters() if p.requires_grad and id(p) not in gate_ids]}]
     if gate_params:
@@ -142,7 +163,12 @@ def train_one(exp: Experiment, data: dict[str, dict], seed: int, tc: TrainConfig
     total = steps_per_epoch * tc.epochs
     warmup = min(tc.warmup_epochs, tc.epochs // 4) * steps_per_epoch   # fewer warm-up epochs for short runs
 
+    if tc.schedule not in ("warmup_cosine", "constant"):
+        raise ValueError(f"schedule must be warmup_cosine|constant, got {tc.schedule!r}")
+
     def lr_lambda(step):
+        if tc.schedule == "constant":
+            return 1.0
         if warmup and step < warmup:
             return (step + 1) / warmup
         prog = (step - warmup) / max(1, total - warmup)
@@ -169,7 +195,8 @@ def train_one(exp: Experiment, data: dict[str, dict], seed: int, tc: TrainConfig
                                      label_smoothing=tc.label_smoothing)
             opt.zero_grad()
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            if tc.grad_clip:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), tc.grad_clip)
             opt.step()
             sched.step()
 
@@ -177,22 +204,22 @@ def train_one(exp: Experiment, data: dict[str, dict], seed: int, tc: TrainConfig
         key = _selection_key(dev_m)
         if best["key"] is None or key > best["key"]:
             thr = best_threshold(dv["y_bin"].numpy(), dev_pred["prob"], metric="f1_w")
-            dev_tuned = binary_metrics(dv["y_bin"].numpy(), dev_pred["prob"], thr)
+            dev_tuned = binary_metrics(dv["y_bin"].numpy(), dev_pred["prob"], thr, score=dev_pred["score"])
             test_m, test_pred = evaluate(model, te, device)
-            test_tuned = binary_metrics(te["y_bin"].numpy(), test_pred["prob"], thr)
+            test_tuned = binary_metrics(te["y_bin"].numpy(), test_pred["prob"], thr, score=test_pred["score"])
             best = {"key": key, "epoch": epoch, "dev": dev_m, "dev_tuned": dev_tuned, "threshold": thr,
                     "test": test_m, "test_tuned": test_tuned, "test_pred": test_pred}
 
     tp = best["test_pred"]
     return {
-        "experiment": exp.name, "seed": seed, "lr": tc.lr, "epochs": tc.epochs,
+        "experiment": exp.name, "backbone": exp.backbone, "seed": seed, "lr": tc.lr, "epochs": tc.epochs,
         "train_config": asdict(tc), "head_config": asdict(cfg), "class_weight_mode": cw_mode,
         "best_epoch": best["epoch"], "dev": best["dev"], "test": best["test"],
         "dev_threshold": best["threshold"], "dev_at_dev_threshold": best["dev_tuned"],
         "test_at_dev_threshold": best["test_tuned"],
         "n_params": sum(p.numel() for p in model.parameters() if p.requires_grad),
         "test_predictions": [
-            {"image": i, "y": int(y), "prob": float(p),
+            {"image": i, "y": int(y), "prob": float(p), "score": float(tp["score"][k]),
              **({"gate": float(tp["gate"][k])} if "gate" in tp else {}),
              **({"type_pred": int(tp["type_pred"][k]), "target_pred": int(tp["target_pred"][k])}
                 if "type_pred" in tp else {})}

@@ -22,6 +22,7 @@ SPLITS = ("train", "dev", "test")
 # To upgrade one, change its hash here and re-run the affected stages with --force.
 REVISIONS = {
     "Salesforce/blip2-itm-vit-g": "520bf73fd0ef6ccce791cd3f06908040aef2d8cc",
+    "openai/clip-vit-large-patch14": "32bd64288804d66eefd0ccbe215aa642df71cc41",
     "uitnlp/visobert": "80164d176be1df83c1c6ded102ae222efa10d6fb",
     "Qwen/Qwen3-VL-8B-Instruct": "0c351dd01ed87e9c1b53cbc748cba10e6187ff3b",
     "Qwen/Qwen3-VL-2B-Instruct": "89644892e4d85e24eaac8bacfd4f463576704203",
@@ -81,7 +82,7 @@ RUNS: dict[str, RunConfig] = {
         seeds=(0,),
         lrs=(1e-4,),
         epochs=1,
-        experiments=("E1_memeblip2", "E5_evidence_only", "E6_full"),
+        experiments=("E1_memeblip2", "E5_evidence_only", "E6_full", "memeclip", "memeclip_full"),
     ),
     "full": RunConfig(
         name="full",

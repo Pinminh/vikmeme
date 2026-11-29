@@ -9,6 +9,13 @@ Text:
   visobert_*     uitnlp/visobert (Vietnamese social-media XLM-R), masked mean pooling, 768-d.
                  Used for the OCR text, each knowledge-note variant, and the raw evidence text.
 
+Image + text (CLIP, openai/clip-vit-large-patch14, the MemeCLIP backbone; same weights as the
+official repo's `clip.load("ViT-L/14")`, loaded through transformers):
+  clip_image     image embedding WITH CLIP's visual projection, 768-d (what MemeCLIP's collator gives).
+  clip_text      text transformer output at the EOT token, WITHOUT the text projection, 768-d.
+  clip_prompts   2 x 1024 cosine-classifier initial weights, ids ("harmless", "harmful"):
+                 normalize(normalize(encode_text("a photo of a {Benign,Harmful} Meme.")) @ visual.proj.T)
+
 The ITM checkpoint is used instead of blip2-opt-2.7b because the OPT checkpoint's Q-Former has
 no text embeddings, so it cannot encode text. The frozen ViT-g is shared by the BLIP-2 checkpoints.
 """
@@ -23,6 +30,9 @@ from .config import REVISIONS
 
 BLIP2_ID = "Salesforce/blip2-itm-vit-g"
 VISOBERT_ID = "uitnlp/visobert"
+CLIP_ID = "openai/clip-vit-large-patch14"
+# MemeCLIP's class names for the 'hate' task (configs.py), in label order (harmless=0, harmful=1).
+CLIP_CLASS_PROMPTS = ("a photo of a Benign Meme.", "a photo of a Harmful Meme.")
 
 
 def save_features(path: str | Path, ids: list[str], feats: torch.Tensor) -> None:
@@ -67,6 +77,34 @@ def blip2_features(image_paths: list[str], texts: list[str], device: str = "cuda
     del model
     torch.cuda.empty_cache()
     return {"blip2_vit": torch.cat(vit), "blip2_qformer": torch.cat(qf), "blip2_text": torch.cat(txt)}
+
+
+@torch.no_grad()
+def clip_features(image_paths: list[str], texts: list[str], device: str = "cuda", bs: int = 64):
+    from transformers import CLIPModel, CLIPProcessor
+
+    rev = REVISIONS[CLIP_ID]
+    proc = CLIPProcessor.from_pretrained(CLIP_ID, revision=rev)
+    model = CLIPModel.from_pretrained(CLIP_ID, revision=rev).to(device).eval()   # fp32, like the repo
+
+    img, txt = [], []
+    for s in range(0, len(image_paths), bs):
+        imgs = [Image.open(p).convert("RGB") for p in image_paths[s : s + bs]]
+        pix = proc(images=imgs, return_tensors="pt")["pixel_values"].to(device)
+        img.append(model.get_image_features(pixel_values=pix).float().cpu())
+        tok = proc.tokenizer(texts[s : s + bs], padding="max_length", truncation=True, max_length=77,
+                             return_tensors="pt").to(device)
+        # pooler_output = final-LN hidden state at the EOT token, before text_projection.
+        txt.append(model.text_model(**tok).pooler_output.float().cpu())
+
+    tok = proc.tokenizer(list(CLIP_CLASS_PROMPTS), padding=True, return_tensors="pt").to(device)
+    tf = torch.nn.functional.normalize(model.get_text_features(**tok), dim=-1)
+    # visual_projection.weight is (768, 1024) = the repo's visual.proj.t()
+    prompts = torch.nn.functional.normalize(tf @ model.visual_projection.weight, dim=-1).float().cpu()
+
+    del model
+    torch.cuda.empty_cache()
+    return {"clip_image": torch.cat(img), "clip_text": torch.cat(txt)}, prompts
 
 
 class ViSoBERT:
