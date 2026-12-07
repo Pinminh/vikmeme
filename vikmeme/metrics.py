@@ -18,13 +18,16 @@ def best_threshold(y_true, prob_harmful, metric: str = "f1_w", grid=None) -> flo
     return max(scored)[2]
 
 
-def binary_metrics(y_true, prob_harmful, threshold: float = 0.5) -> dict[str, float]:
+def binary_metrics(y_true, prob_harmful, threshold: float = 0.5, score=None) -> dict[str, float]:
+    """`score` (optional) is any increasing function of P(harmful), e.g. the logit margin. AUROC uses it
+    when given: it ranks exactly like P(harmful) but does not saturate to ties at 0/1 in float32."""
     y_true = np.asarray(y_true)
     prob = np.asarray(prob_harmful, dtype=float)
+    rank = prob if score is None else np.asarray(score, dtype=float)
     pred = (prob >= threshold).astype(int)
     p, r, f1w, _ = precision_recall_fscore_support(y_true, pred, average="weighted", zero_division=0)
     try:
-        auroc = roc_auc_score(y_true, prob) if len(set(y_true.tolist())) == 2 else math.nan
+        auroc = roc_auc_score(y_true, rank) if len(set(y_true.tolist())) == 2 else math.nan
     except ValueError:
         auroc = math.nan
     return {

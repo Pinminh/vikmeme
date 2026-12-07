@@ -38,7 +38,7 @@ cp .env.example .env
 # 4. Check that the code works on your account. This runs the unit tests in a Modal CPU container
 #    and takes about 3 minutes the first time, while the image builds.
 modal run modal_app.py --stage test
-#    Expected last lines:  "23 passed"  and  "unit tests passed"
+#    Expected last lines:  "32 passed"  and  "unit tests passed"
 
 # 5. Upload the dataset to a Modal Volume named "vikmeme". The Volume is created automatically.
 modal run modal_app.py --stage upload --data-dir /path/to/sample-data
@@ -74,8 +74,8 @@ modal run modal_app.py --stage all --run full
 | 2 | `modal run modal_app.py --stage entities --run full` | Qwen3-VL-8B lists the entities and search queries for each meme. | H100, about 3 min (the first run also downloads the model, about 17 GB) |
 | 3 | `modal run modal_app.py --stage retrieve --run full` | Lexicon matching, Vietnamese Wikipedia and Serper search. Wikipedia is looked up by exact title in batches of 20; ≤3 Serper queries per meme. All responses are cached. | CPU, about 4–5 min (measured: 262 s) |
 | 4 | `modal run modal_app.py --stage notes --run full` | Qwen3-VL-8B writes the context notes. There are **6 variants**: noret, full, and minus_{slang,toxic,wiki,web}. All 3,210 notes go to vLLM as one batch. | H100, about 6 min (measured: 3 min of generation + model load) |
-| 5 | `modal run modal_app.py --stage features --run full` | Frozen BLIP-2 and ViSoBERT features, cached as `.pt` files. | H100, about 1–2 min |
-| 6 | `modal run modal_app.py --stage train --run full` | 13 experiments, 1 seed, 1 lr (see `--seeds`/`--lr`). The experiments run in parallel containers. | CPU, about 1 min |
+| 5 | `modal run modal_app.py --stage features --run full` | Frozen BLIP-2, CLIP ViT-L/14 (for MemeCLIP) and ViSoBERT features, cached as `.pt` files. If the BLIP-2/ViSoBERT features already exist, only the missing CLIP ones are computed. | H100, about 1–2 min |
+| 6 | `modal run modal_app.py --stage train --run full` | 24 experiments (13 MemeBLIP2 + 11 MemeCLIP), 1 seed, 1 lr (see `--seeds`/`--lr`). The experiments run in parallel containers. Rows already trained are skipped. | CPU, about 1–2 min |
 | 7 | `modal run modal_app.py --stage report --run full` | Builds the results tables. | CPU, about 1 min |
 
 Measured on 2026-11-28: stages 3–7 took **12.5 minutes** in total, with a warm model cache on the Volume.
@@ -154,6 +154,28 @@ With the default single seed each value is that run's number (std 0). If you tra
 | E9_no_mt | full, binary only | Multi-task ablation on the full model |
 | E10_qformer_img | Q-Former image features instead of ViT-g | Image-feature choice |
 
+**MemeCLIP backbone: the same knowledge module as a plug-in.** These rows mirror the ladder above
+on MemeCLIP, keeping CLIP's own text encoder and MemeCLIP's published training recipe (10 epochs,
+batch 16, constant lr). The knowledge module and its settings are identical to the MemeBLIP2 rows.
+
+| ID | Setting | Mirrors |
+|---|---|---|
+| memeclip | MemeCLIP reimplementation (binary only) | E1 |
+| memeclip_mt | + class weights + type/target auxiliary heads | E3 |
+| memeclip_note_noret | + VLM note without retrieval | E4 |
+| memeclip_evidence_only | + retrieved evidence, no VLM note | E5 |
+| **memeclip_full** | **MemeCLIP + full knowledge module** | E6 |
+| memeclip_minus_{slang,toxic,wiki,web} | full minus one knowledge source | E7a–d |
+| memeclip_concat | concat fusion instead of the gate | E8 |
+| memeclip_no_mt | full, binary only | E9 |
+
+To train only the MemeCLIP rows on a run whose MemeBLIP2 rows are done:
+`modal run modal_app.py --stage features,train,report --run full` (finished rows are skipped), or
+`--only memeclip,memeclip_full` for just the two main rows.
+
+Report one table per backbone. The plug-in claim is "full beats the plain backbone" and "full beats
+the side-task row" on **both** backbones. Compare rows within a backbone, never across backbones.
+
 The main claims to check are E6 > E1 (the method beats MemeBLIP2) and E6 > E3 (the knowledge adds value beyond the Vietnamese encoder). E4 and E5 together show whether the gain comes from *knowledge* or simply from *using a VLM*.
 
 ## 7. Where things live on the Volume
@@ -200,8 +222,8 @@ Browse it with `modal volume ls vikmeme /runs/full`.
 | `vikmeme/retrieval.py` | Wikipedia and Serper clients with caching; evidence assembly and formatting. |
 | `vikmeme/prompts.py`, `notes.py` | Label-blind VLM prompts; JSON parsing; removal of verdict sentences. |
 | `vikmeme/vlm.py` | vLLM wrapper for Qwen3-VL (greedy decoding, so outputs are reproducible). |
-| `vikmeme/features.py` | Frozen BLIP-2 (ViT-g, Q-Former, text) and ViSoBERT encoders. |
-| `vikmeme/model.py` | MemeBLIP2 head + gated knowledge fusion + multi-task heads. |
+| `vikmeme/features.py` | Frozen BLIP-2 (ViT-g, Q-Former, text), CLIP ViT-L/14 (MemeCLIP) and ViSoBERT encoders. |
+| `vikmeme/model.py` | The plug-in `KnowledgeInjector`, the MemeBLIP2 head and the MemeCLIP head, plus multi-task heads. |
 | `vikmeme/train.py`, `metrics.py`, `report.py` | Training loop, metrics, result tables. |
-| `vikmeme/experiments.py` | The experiment grid (E1–E10). |
+| `vikmeme/experiments.py` | The experiment grid (E1–E10 on MemeBLIP2, memeclip_* on MemeCLIP). |
 | `tests/test_core.py` | Offline unit tests: `modal run modal_app.py --stage test`. |

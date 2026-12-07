@@ -288,7 +288,7 @@ def features(run_name: str, force: bool = False) -> dict:
     """Encode images, OCR text, notes and evidence with the frozen encoders. Cached as .pt files."""
     from vikmeme.config import EVIDENCE_SOURCES, get_run
     from vikmeme.data import ocr_text
-    from vikmeme.features import ViSoBERT, blip2_features, save_features
+    from vikmeme.features import ViSoBERT, blip2_features, clip_features, save_features
     from vikmeme.retrieval import format_evidence
 
     run = get_run(run_name)
@@ -303,6 +303,15 @@ def features(run_name: str, force: bool = False) -> dict:
         for name, t in feats.items():
             save_features(fdir / f"{name}.pt", ids, t)
             done.append(name)
+
+    if force or not (fdir / "clip_prompts.pt").exists():
+        # MemeCLIP backbone. CLIP's tokenizer is English too; OCR lines are joined with spaces.
+        feats, prompts = clip_features([p for _, p in memes], [ocr_text(s).replace("\n", " ") for s, _ in memes])
+        for name, t in feats.items():
+            save_features(fdir / f"{name}.pt", ids, t)
+            done.append(name)
+        save_features(fdir / "clip_prompts.pt", ["harmless", "harmful"], prompts)
+        done.append("clip_prompts")
 
     texts: dict[str, list[str]] = {}
     if force or not (fdir / "visobert_ocr.pt").exists():
@@ -332,6 +341,8 @@ def _load_experiment_data(run, exp_name: str) -> dict:
     from vikmeme.data import load_all
     from vikmeme.experiments import EXPERIMENTS, required_features
     from vikmeme.features import load_features
+    import torch
+
     from vikmeme.train import build_tensors
 
     feats = {}
@@ -341,7 +352,10 @@ def _load_experiment_data(run, exp_name: str) -> dict:
             raise FileNotFoundError(f"{p} missing - run the earlier stages first (see README)")
         feats[name] = load_features(p)
     splits = load_all(DATA_DIR, run.max_memes_per_split)
-    return {k: build_tensors(v, feats, EXPERIMENTS[exp_name]) for k, v in splits.items()}
+    data = {k: build_tensors(v, feats, EXPERIMENTS[exp_name]) for k, v in splits.items()}
+    if "clip_prompts" in feats:       # MemeCLIP: cosine classifier starts from CLIP prompt embeddings
+        data["prompt_weight"] = torch.stack([feats["clip_prompts"][c] for c in ("harmless", "harmful")])
+    return data
 
 
 @app.function(image=torch_image, volumes=VOLS, cpu=4, memory=8192, timeout=3600)
@@ -357,7 +371,7 @@ def train_experiment(run_name: str, exp_name: str, force: bool = False,
 
     from vikmeme.config import get_run
     from vikmeme.experiments import EXPERIMENTS, required_features
-    from vikmeme.train import TrainConfig, split_overrides, train_one
+    from vikmeme.train import default_train_config, split_overrides, train_one
 
     run = get_run(run_name)
     exp = EXPERIMENTS[exp_name]
@@ -377,7 +391,7 @@ def train_experiment(run_name: str, exp_name: str, force: bool = False,
             old.unlink()   # --force: drop the results of the old settings
     data = _load_experiment_data(run, exp_name)
 
-    base = replace(TrainConfig(epochs=run.epochs), **train_kw)
+    base = replace(default_train_config(exp.backbone, run.epochs), **train_kw)
     lrs = [base.lr] if "lr" in train_kw else list(lrs or run.lrs)
     n_new = 0
     for seed in (seeds or run.seeds):
